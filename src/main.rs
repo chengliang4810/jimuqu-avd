@@ -1,0 +1,618 @@
+mod version;
+use version::{Policy, Version};
+mod console;
+mod list;
+mod network;
+mod sites;
+mod storage;
+use anyhow::{Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{Path, Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::{Local, SecondsFormat};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{env, fs, sync::Arc, time::Duration};
+use tokio::sync::Mutex;
+use tower_http::services::ServeDir;
+use uuid::Uuid;
+
+const DATABASE: &str = "library/avd.db";
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+struct Config {
+    jable: bool,
+    getav: bool,
+    minutes: u32,
+    parallel: usize,
+    retries: u32,
+    retain: usize,
+    directory: Option<String>,
+    #[serde(default)]
+    policy: Policy,
+    #[serde(default = "version::order")]
+    order: Vec<String>,
+    enrich: bool,
+    mode: String,
+    proxy: String,
+    subscription: String,
+    node: String,
+    timeout: u64,
+    avatars: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            jable: false,
+            getav: false,
+            minutes: 10,
+            parallel: 3,
+            retries: 2,
+            retain: 0,
+            directory: None,
+            policy: Policy::All,
+            order: version::order(),
+            enrich: true,
+            mode: "direct".into(),
+            proxy: String::new(),
+            subscription: String::new(),
+            node: String::new(),
+            timeout: 40,
+            avatars: true,
+        }
+    }
+}
+#[derive(Serialize)]
+struct LogEntry {
+    timestamp: String,
+    message: String,
+}
+impl LogEntry {
+    fn record(message: String) -> Self {
+        let timestamp = Local::now().to_rfc3339_opts(SecondsFormat::Millis, false);
+        eprintln!("[{timestamp}] {message}");
+        Self { timestamp, message }
+    }
+}
+struct App {
+    db: Connection,
+    c: Config,
+    password: String,
+    session: String,
+    attempts: Vec<std::time::Instant>,
+    net: network::Net,
+    preview: Option<Arc<network::Subscription>>,
+    scan: bool,
+    logs: Vec<LogEntry>,
+    running: std::collections::HashMap<String, ActiveJob>,
+}
+struct ActiveJob {
+    task: tokio::task::AbortHandle,
+    progress: sites::Progress,
+}
+type Shared = Arc<Mutex<App>>;
+impl App {
+    fn log(&mut self, message: String) {
+        self.logs.insert(0, LogEntry::record(message));
+        self.logs.truncate(80);
+    }
+    fn add(&self, url: &str, subscription: &str, title: &str) -> Result<usize> {
+        let (raw, site, url) = sites::identify(url)?;
+        let code = version::standard(&raw);
+        let manual = subscription.is_empty();
+        let hint = match site {
+            "GetAV"
+                if manual
+                    && reqwest::Url::parse(&url)?
+                        .query_pairs()
+                        .any(|(key, value)| key == "uc" && value == "0") =>
+            {
+                "raw"
+            }
+            "GetAV" => "getav",
+            _ => subscription,
+        };
+        let version = Version::detect(&raw, site, hint, "", &[]);
+        let id = format!("{code}~{site}~{raw}~{}", version.kind);
+        let added = self.db.execute(
+            "insert into jobs(id,site,url,status,meta) values(?,?,?,'queued',?)
+             on conflict(id) do update set status='queued',attempts=0,error='',meta=excluded.meta,url=excluded.url
+             where jobs.status in ('removed','skipped') and ?",
+            params![id, site, url, json!({"code":code,"hint":hint,"label":version.label,"title":title}).to_string(),manual],
+        )?;
+        if added == 0 && !manual && !title.is_empty() {
+            self.db.execute(
+                "update jobs set meta=json_set(meta,'$.title',?1) where id=?2
+                 and status in ('queued','paused','failed','blocked')
+                 and coalesce(json_extract(meta,'$.title'),'')=''",
+                params![title, id],
+            )?;
+        }
+        Ok(added)
+    }
+    fn snapshot(&self) -> Value {
+        let progress = self
+            .running
+            .iter()
+            .map(|(id, job)| (id.clone(), job.progress.snapshot(true)))
+            .collect::<serde_json::Map<_, _>>();
+        let mut config = self.c.clone();
+        if !config.subscription.is_empty() {
+            config.subscription = "••••••".into()
+        }
+        let nodes = self
+            .net
+            .subscription
+            .as_ref()
+            .map_or(&[][..], |s| s.nodes.as_slice());
+        json!({"config":config,"revision":self.db.total_changes(),"progress":progress,"logs":self.logs,"nodes":nodes})
+    }
+    fn remove_version(&self, id: &str, version: &Version) -> Result<()> {
+        storage::remove(version)?;
+        self.db
+            .execute("update jobs set status='removed' where id=?", [id])?;
+        Ok(())
+    }
+    fn prune(&self, changed: Option<&str>) -> Result<()> {
+        if self.c.policy != Policy::All {
+            let mut st=self.db.prepare("select distinct json_extract(meta,'$.code') from jobs where status='done' and json_extract(meta,'$.code') is not null and (?1 is null or json_extract(meta,'$.code')=?1)")?;
+            for code in st.query_map([changed], |r| r.get::<_, String>(0))? {
+                let versions = version::saved(&self.db, &code?)?;
+                for (id, v) in &versions {
+                    if versions
+                        .iter()
+                        .any(|(_, other)| other.beats(v, &self.c) && other.available())
+                    {
+                        self.remove_version(id, v)?;
+                    }
+                }
+            }
+        }
+        if self.c.retain == 0 {
+            return Ok(());
+        }
+        let mut st=self.db.prepare("select id,meta from jobs where status='done' order by finished desc,rowid desc limit -1 offset ?")?;
+        for row in st.query_map([self.c.retain], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (id, meta) = row?;
+            self.remove_version(&id, &serde_json::from_str(&meta)?)?;
+        }
+        Ok(())
+    }
+}
+async fn auth(State(a): State<Shared>, req: Request, next: Next) -> Response {
+    let cookie = format!("avd={}", a.lock().await.session);
+    if !req
+        .headers()
+        .get("cookie")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.split(';').any(|v| v.trim() == cookie))
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
+}
+async fn login(State(a): State<Shared>, Json(pass): Json<String>) -> Response {
+    let mut app = a.lock().await;
+    app.attempts
+        .retain(|t| t.elapsed() < Duration::from_secs(60));
+    if app.attempts.len() >= 12 {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "密码错误次数过多，请一分钟后重试",
+        )
+            .into_response();
+    }
+    if pass != app.password {
+        app.attempts.push(std::time::Instant::now());
+        drop(app);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    (
+        [(
+            "set-cookie",
+            format!("avd={}; Path=/; HttpOnly; SameSite=Strict", app.session),
+        )],
+        "ok",
+    )
+        .into_response()
+}
+fn reply(r: Result<Value>) -> Response {
+    match r {
+        Ok(v) => ([("cache-control", "no-store")], Json(v)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+async fn command(
+    State(a): State<Shared>,
+    Path(op): Path<String>,
+    Json(v): Json<Value>,
+) -> Response {
+    reply(action(a, &op, v).await)
+}
+async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
+    if op == "folders" {
+        return storage::folders().await;
+    }
+    if op == "subscription" {
+        let source = match v.as_str() {
+            Some("••••••") => a.lock().await.c.subscription.clone(),
+            Some(source) => source.to_owned(),
+            None => anyhow::bail!("请填写订阅地址或 Clash YAML"),
+        };
+        let preview = network::Subscription::load(&source).await?;
+        let result = json!({"id":preview.id,"nodes":preview.nodes});
+        a.lock().await.preview = Some(preview);
+        return Ok(result);
+    }
+    if op == "save" {
+        let preview_id = v.get("preview").and_then(Value::as_str).map(str::to_owned);
+        let mut c: Config = serde_json::from_value(v)?;
+        ensure!(
+            (1..=16).contains(&c.parallel)
+                && c.minutes > 0
+                && c.minutes <= 1440
+                && c.retries <= 10
+                && (5..=300).contains(&c.timeout),
+            "请检查并发、间隔和超时范围"
+        );
+        ensure!(
+            c.order.len() == 6
+                && version::OPTIONS
+                    .iter()
+                    .all(|o| c.order.iter().any(|v| v == o)),
+            "版本顺序无效"
+        );
+        let (cached, reconnect, previous) = {
+            let app = a.lock().await;
+            let cached = if let Some(id) = &preview_id {
+                let preview = app
+                    .preview
+                    .as_ref()
+                    .filter(|s| &s.id == id && c.mode == "internal")
+                    .ok_or_else(|| anyhow::anyhow!("节点列表已更新，请重新加载节点"))?;
+                c.subscription.clone_from(&preview.source);
+                Some(preview.clone())
+            } else {
+                if c.subscription == "••••••" {
+                    c.subscription.clone_from(&app.c.subscription);
+                }
+                app.net.subscription.clone()
+            };
+            let reconnect = preview_id.is_some()
+                || app.net.offline
+                || c.mode != app.c.mode
+                || c.proxy != app.c.proxy
+                || c.subscription != app.c.subscription
+                || c.node != app.c.node
+                || c.timeout != app.c.timeout;
+            (cached, reconnect, app.c.clone())
+        };
+        if let Some(directory) = &c.directory
+            && previous.directory != c.directory
+        {
+            storage::check(directory).await?;
+        }
+        let net = if reconnect {
+            Some(network::open(&c, cached).await?)
+        } else {
+            None
+        };
+        let mut app = a.lock().await;
+        ensure!(app.c == previous, "设置已变更，请刷新页面后重试");
+        if let Some(net) = &net {
+            ensure!(
+                app.running.is_empty() || (!app.net.uses_core() && !net.uses_core()),
+                "请暂停下载再切换内置代理"
+            );
+        }
+        app.db.execute(
+            "insert or replace into settings values(1,?)",
+            [serde_json::to_string(&c)?],
+        )?;
+        let prune =
+            c.policy != previous.policy || c.order != previous.order || c.retain != previous.retain;
+        app.scan |= reconnect
+            || c.jable != previous.jable
+            || c.getav != previous.getav
+            || c.minutes != previous.minutes;
+        app.c = c;
+        if let Some(net) = net {
+            app.net = net;
+        }
+        app.preview = None;
+        if prune {
+            app.prune(None)?;
+        }
+        return Ok(json!(true));
+    }
+    let mut app = a.lock().await;
+    let id = v.as_str().unwrap_or_default();
+    match op {
+        "movie" => return list::versions(&app.db, id),
+        "refresh" => {
+            ensure!(!app.net.offline, "请先检查网络设置");
+            let (url, meta) = app.db.query_row(
+                "select url,meta from jobs where id=? and status='done'",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            let client = app.net.client.clone();
+            let config = app.c.clone();
+            drop(app);
+            let next = sites::refresh(&client, &config, &url, &meta)
+                .await
+                .map_err(|e| anyhow::anyhow!(network::error_message(e)))?;
+            let app = a.lock().await;
+            ensure!(
+                app.db.execute(
+                    "update jobs set meta=? where id=? and status='done'",
+                    params![next.to_string(), id]
+                )? == 1,
+                "影片已移出媒体库"
+            );
+        }
+        "scan" => {
+            ensure!(app.c.jable || app.c.getav, "请先在站点订阅中启用分类");
+            app.scan = true
+        }
+        "add" => {
+            ensure!(app.add(id.trim(), "", "")? == 1, "任务已存在")
+        }
+        "pause" | "retry" | "cancel" => {
+            let status = match op {
+                "pause" => "paused",
+                "cancel" => "cancelled",
+                _ => "queued",
+            };
+            let progress = app
+                .running
+                .get(id)
+                .filter(|_| op == "pause")
+                .map(|job| job.progress.snapshot(false).to_string());
+            app.db.execute(
+                "update jobs set status=?,attempts=0,error='',meta=case when ?2 is null
+                 then json_remove(meta,'$.progress') else json_set(meta,'$.progress',json(?2)) end
+                 where id=?3 and status not in ('done','removed')",
+                params![status, progress, id],
+            )?;
+            if let Some(h) = app.running.remove(id) {
+                h.task.abort()
+            }
+        }
+        "test" => {
+            ensure!(!app.net.offline, "代理未启动，请重新保存网络设置");
+            let client = app.net.client.clone();
+            drop(app);
+            return Ok(network::test(&client).await);
+        }
+        _ => anyhow::bail!("未知操作"),
+    }
+    Ok(json!(true))
+}
+async fn worker(a: Shared) -> Result<()> {
+    let mut next = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut app = a.lock().await;
+        if app.net.offline {
+            continue;
+        }
+        if app.scan || next <= tokio::time::Instant::now() {
+            app.scan = false;
+            next = tokio::time::Instant::now() + Duration::from_secs(60 * app.c.minutes as u64);
+            let c = app.c.clone();
+            let client = app.net.client.clone();
+            let state = a.clone();
+            tokio::spawn(async move {
+                for (enabled, url) in [(c.jable, sites::JABLE), (c.getav, sites::GETAV)] {
+                    if !enabled {
+                        continue;
+                    }
+                    let result = sites::scan(&client, url).await;
+                    let mut app = state.lock().await;
+                    let msg = match result {
+                        Ok(catalog) => {
+                            let subscription = if url == sites::JABLE {
+                                "jable"
+                            } else {
+                                "getav"
+                            };
+                            match catalog
+                                .links
+                                .iter()
+                                .map(|l| app.add(&l.url, subscription, &l.title))
+                                .sum::<Result<usize>>()
+                            {
+                                Ok(n) => format!("{} · 新增 {n} 项", catalog.status),
+                                Err(e) => e.to_string(),
+                            }
+                        }
+                        Err(e) => network::error_message(e),
+                    };
+                    app.log(format!("{url} · {msg}"));
+                }
+            });
+        }
+        while app.running.len() < app.c.parallel {
+            let job = app.db.query_row(
+                "select id,url,attempts,json_extract(meta,'$.code'),json_extract(meta,'$.hint'),
+                 case when json_type(meta,'$.directory') is null and attempts=0 and json_type(meta,'$.progress') is null
+                 then ?1 else json_extract(meta,'$.directory') end
+                 from jobs j where status='queued' and not exists(
+                   select 1 from jobs r where r.status='running' and json_extract(r.meta,'$.code')=json_extract(j.meta,'$.code'))
+                 order by attempts,rowid limit 1", [&app.c.directory],
+                |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,
+                    r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?)));
+            let (id, url, n, code, hint, directory) = match job {
+                Ok(j) => j,
+                Err(rusqlite::Error::QueryReturnedNoRows) => break,
+                Err(e) => return Err(e.into()),
+            };
+            app.db.execute(
+                "update jobs set status='running',error='',attempts=attempts+1,meta=json_set(meta,'$.directory',?2) where id=?1",
+                params![id, directory],
+            )?;
+            let state = a.clone();
+            let client = app.net.client.clone();
+            let proxy = app.net.proxy.clone();
+            let mut c = app.c.clone();
+            c.directory = directory;
+            let saved = version::saved(&app.db, &code)?;
+            let key = id.clone();
+            let progress = sites::Progress::default();
+            let updates = progress.clone();
+            let h = tokio::spawn(async move {
+                let result = async {
+                    if let Some(path) = &c.directory {
+                        storage::check(path).await?;
+                    }
+                    let detail = sites::detail(&client, &url, &hint).await?;
+                    if !detail.title().is_empty() {
+                        state.lock().await.db.execute(
+                            "update jobs set meta=json_set(meta,'$.title',?1) where id=?2 and status='running'
+                             and json_extract(meta,'$.title') is not ?1",
+                            params![detail.title(), id],
+                        )?;
+                    }
+                    sites::download(&client, &proxy, &c, detail, &saved, &updates).await
+                }.await;
+                let mut app = state.lock().await;
+                app.running.remove(&id);
+                let (status, meta, error) = match result {
+                    Ok(Some(m)) => ("done", Some(m.to_string()), String::new()),
+                    Ok(None) => ("skipped", None, "已有相同或优先版本".into()),
+                    Err(e) => (
+                        if e.is::<sites::AccessDenied>() {
+                            "blocked"
+                        } else if n < c.retries {
+                            "queued"
+                        } else {
+                            "failed"
+                        },
+                        None,
+                        network::error_message(e),
+                    ),
+                };
+                app.log(format!("{id} · {status} {error}"));
+                if let Err(e) = app.db.execute(
+                    "update jobs set status=?,meta=coalesce(?,meta),error=?,finished=unixepoch() where id=? and status='running'",
+                    params![status, meta, error, id],
+                ) {
+                    app.log(e.to_string())
+                }
+                if status == "done"
+                    && let Err(e) = app.prune(Some(&code))
+                {
+                    app.log(e.to_string())
+                }
+            });
+            app.running.insert(
+                key,
+                ActiveJob {
+                    task: h.abort_handle(),
+                    progress,
+                },
+            );
+        }
+    }
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    if env::args().nth(1).as_deref() == Some("--ssh-proxy") {
+        return console::ssh_proxy();
+    }
+    let arg = |key: &str| env::args().skip_while(|s| s != key).nth(1);
+    let password = match arg("--password").or_else(|| env::var("AVD_PASSWORD").ok()) {
+        Some(password) => password,
+        None if env::args().nth(1).as_deref() == Some("--interactive") => {
+            rpassword::prompt_password("设置 AVD 访问密码（至少 6 位）：")?
+        }
+        None => String::new(),
+    };
+    ensure!(
+        password.trim().chars().count() >= 6,
+        "请用 --password 或 AVD_PASSWORD 设置至少 6 位访问密码"
+    );
+    let bind = arg("--bind").unwrap_or("127.0.0.1:9860".into());
+    fs::create_dir_all("library/videos")?;
+    fs::create_dir_all("library/temp")?;
+    let db = Connection::open(DATABASE)?;
+    db.execute_batch("create table if not exists settings(id integer primary key,value text);
+ create table if not exists jobs(id text primary key,site text,url text,status text,meta text default '{}',error text default '',attempts integer default 0,finished integer default 0);
+ create index if not exists movie_file on jobs(json_extract(meta,'$.file')) where status='done';
+ create index if not exists job_queue on jobs(status,json_extract(meta,'$.code'));
+ update jobs set status='queued',attempts=max(0,attempts-1),meta=json_set(meta,'$.directory',json_extract(meta,'$.directory')) where status='running';")?;
+    list::create_indexes(&db)?;
+    use rusqlite::OptionalExtension;
+    let mut c: Config = db
+        .query_row("select value from settings where id=1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(proxy) = arg("--proxy") {
+        c.mode = "external".into();
+        c.proxy = proxy
+    }
+    let mut logs = vec![];
+    let net = match network::open(&c, None).await {
+        Ok(n) => n,
+        Err(e) => {
+            logs.push(LogEntry::record(format!(
+                "代理初始化失败，任务已暂停，请重新保存网络设置 · {e}"
+            )));
+            network::offline()?
+        }
+    };
+    let app = Arc::new(Mutex::new(App {
+        db,
+        c,
+        password,
+        net,
+        preview: None,
+        session: Uuid::new_v4().to_string(),
+        attempts: vec![],
+        scan: true,
+        logs,
+        running: Default::default(),
+    }));
+    let router = Router::new()
+        .route(
+            "/api/state",
+            get(|State(a): State<Shared>| async move { reply(Ok(a.lock().await.snapshot())) }),
+        )
+        .route("/api/list", get(list::read))
+        .route("/api/{op}", post(command))
+        .route("/media/{file}/{*asset}", get(storage::media))
+        .layer(middleware::from_fn_with_state(app.clone(), auth))
+        .route("/login", post(login))
+        .fallback_service(ServeDir::new(
+            env::var("AVD_WEB").unwrap_or("web/dist".into()),
+        ))
+        .with_state(app.clone());
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    println!("http://{bind}");
+    tokio::select! {r=worker(app)=>r,r=axum::serve(listener,router).into_future()=>Ok(r?),_=shutdown()=>Ok(())}
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+        tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}

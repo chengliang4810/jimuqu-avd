@@ -1,17 +1,21 @@
 #!/bin/bash
-set -u
-
-APP_NAME="${TRIM_APPNAME:-jimuqu-avd-native}"
-SHARE_ROOT="/var/apps/${APP_NAME}/shares/${APP_NAME}"
-CONFIG_DIR="${SHARE_ROOT}/config"
-DATA_DIR="${SHARE_ROOT}/data"
-
-mkdir -p "$CONFIG_DIR" "$DATA_DIR"
-
-if [ ! -f "$CONFIG_DIR/config.json" ]; then
-    cp "${TRIM_APPDEST}/config/config.json" "$CONFIG_DIR/config.json"
-fi
-
-chmod +x "${TRIM_APPDEST}/bin/avd"
-
-exit 0
+set -eu
+share="${TRIM_DATA_SHARE_PATHS%%:*}"
+previous="${share%/*}/$TRIM_APPNAME"
+link="$TRIM_PKGVAR/library/videos"
+[[ -L "$link" && "$(readlink "$link")" == "$previous/videos" && "$previous" != "$share" ]] || exit 0
+[[ -d "$share" && ! -L "$share" && ! -L "$previous" ]] || exit 1
+shopt -s dotglob nullglob
+for name in videos .partial; do
+    [[ -d "$previous/$name" ]] || continue
+    [[ ! -L "$previous/$name" && ! -L "$share/$name" ]] || exit 1
+    existing=("$share/$name"/*)
+    if ((${#existing[@]})); then
+        echo "目标目录 $share/$name 已有文件，已保留原文件" >> "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+        exit 1
+    fi
+done
+for name in videos .partial; do
+    [[ -d "$previous/$name" ]] || continue
+    mv -T -- "$previous/$name" "$share/$name"
+done

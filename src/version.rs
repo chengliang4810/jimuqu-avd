@@ -1,0 +1,181 @@
+use super::*;
+use regex::Regex;
+
+#[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Policy {
+    #[default]
+    All,
+    Uncensored,
+    Chinese,
+    Custom,
+}
+pub const OPTIONS: [&str; 6] = ["U-C", "M-C", "A-C", "U", "M", "A"];
+pub fn order() -> Vec<String> {
+    OPTIONS.iter().map(|s| s.to_string()).collect()
+}
+
+#[derive(Default, Serialize, Deserialize, Clone, Debug)]
+pub struct Version {
+    pub code: String,
+    pub kind: String,
+    pub sub: String,
+    pub file: String,
+    pub directory: Option<String>,
+    pub label: String,
+}
+fn split(raw: &str) -> (&str, &str) {
+    let Some((base, tail)) = raw.rsplit_once('-') else {
+        return (raw, "");
+    };
+    if !matches!(
+        tail,
+        "C" | "CH" | "UC" | "U" | "AI" | "AIUC" | "UNCENSORED" | "LEAK" | "AIC" | "M"
+    ) {
+        return (raw, "");
+    }
+    let mut code = base;
+    if matches!(tail, "C" | "CH")
+        && let Some((stem, k)) = base.rsplit_once('-')
+        && matches!(k, "U" | "AI" | "M" | "LEAK" | "UNCENSORED")
+    {
+        code = stem
+    }
+    if !code.bytes().any(|c| c.is_ascii_digit()) {
+        return (raw, "");
+    }
+    (code, &raw[code.len() + 1..])
+}
+pub fn standard(raw: &str) -> String {
+    let normalized = raw.replace('_', "-");
+    let code = split(&normalized).0;
+    let re = Regex::new(r"^([A-Z]{2,12})(\d{2,6})$").unwrap();
+    re.replace(code, "$1-$2").into_owned()
+}
+impl Version {
+    pub fn detect(raw: &str, site: &str, hint: &str, title: &str, tags: &[String]) -> Self {
+        let raw = raw.replace('_', "-");
+        let code = standard(&raw);
+        let suffix = split(&raw).1;
+        let text = format!("{} {}", title, tags.join(" "))
+            .to_uppercase()
+            .replace('無', "无")
+            .replace('碼', "码")
+            .replace('洩', "泄")
+            .replace('馬', "马")
+            .replace('賽', "赛")
+            .replace('體', "体")
+            .replace('簡', "简");
+        let has = |keys: &[&str]| keys.iter().any(|key| text.contains(key));
+        let (kind, name) = if site == "Jable" {
+            ("M", "有码")
+        } else if hint == "getav"
+            || suffix.starts_with("AI")
+            || has(&[
+                "AI去码",
+                "AI 去码",
+                "AI无码",
+                "AI 无码",
+                "AI解码",
+                "AI 解码",
+                "AI修复",
+                "AI 修复",
+                "去马赛克",
+                "DECENSORED",
+                "AI-UNCENSORED",
+            ])
+        {
+            ("A", "AI 去码")
+        } else if matches!(suffix, "U" | "U-C" | "UC" | "U-CH" | "LEAK" | "LEAK-C")
+            || has(&["无码流出", "流出无码", "无码泄露", "無修正流出", "LEAKED"])
+        {
+            ("U", "无码流出")
+        } else if suffix.starts_with('M')
+            || has(&["有码", "有修正"])
+            || (text.contains("CENSORED") && !text.contains("UNCENSORED"))
+        {
+            ("M", "有码")
+        } else if suffix.starts_with("UNCENSORED") || has(&["无码", "无修正", "UNCENSORED"]) {
+            ("X", "无码（类型待确认）")
+        } else {
+            ("O", "原版")
+        };
+        let (sub, subtitle) = if has(&["无字幕", "无字版", "无中字", "NO SUB", "RAW ONLY"])
+        {
+            ("R", "无字幕")
+        } else if suffix.ends_with('C')
+            || suffix.ends_with("CH")
+            || has(&[
+                "中字",
+                "中文字幕",
+                "中文翻译",
+                "CHINESE SUB",
+                "CHINESE-SUB",
+                "简体中文",
+                "繁体中文",
+            ])
+            || hint == "jable"
+        {
+            ("C", "中文字幕")
+        } else {
+            ("Q", "")
+        };
+        let label = if subtitle.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} · {subtitle}")
+        };
+        let mut file = format!("{code}-{kind}-{sub}");
+        if kind == "X" || sub == "Q" {
+            file.push_str(&format!("~{site}~{raw}"))
+        }
+        Self {
+            code,
+            kind: kind.into(),
+            sub: sub.into(),
+            file,
+            directory: None,
+            label,
+        }
+    }
+    pub fn available(&self) -> bool {
+        storage::movie(self.directory.as_deref(), &self.file).is_ok_and(|dir| {
+            fs::symlink_metadata(dir.join(format!("{}.mp4", self.file)))
+                .is_ok_and(|f| f.is_file() && f.len() > 0)
+        })
+    }
+    fn preference(&self, c: &Config) -> Option<usize> {
+        if self.sub == "Q" || matches!(self.kind.as_str(), "O" | "X") {
+            return None;
+        }
+        match c.policy {
+            Policy::All => None,
+            Policy::Uncensored => Some(usize::from(self.kind == "U")),
+            Policy::Chinese => Some(usize::from(self.sub == "C")),
+            Policy::Custom => {
+                let token = format!("{}{}", self.kind, if self.sub == "C" { "-C" } else { "" });
+                c.order.iter().rev().position(|s| *s == token)
+            }
+        }
+    }
+    pub fn beats(&self, other: &Self, c: &Config) -> bool {
+        self.code == other.code
+            && self
+                .preference(c)
+                .zip(other.preference(c))
+                .is_some_and(|(a, b)| a > b)
+    }
+}
+pub fn saved(db: &Connection, code: &str) -> Result<Vec<(String, Version)>> {
+    let mut stmt = db.prepare(
+        "select id,meta from jobs where status='done' and json_extract(meta,'$.code')=?",
+    )?;
+    let rows = stmt.query_map([code], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    rows.map(|row| {
+        let (id, meta) = row?;
+        Ok((id, serde_json::from_str(&meta)?))
+    })
+    .collect()
+}

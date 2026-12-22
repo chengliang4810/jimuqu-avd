@@ -1,117 +1,76 @@
 #!/bin/bash
+set -eu
 
-set -u
+bin="$TRIM_APPDEST/bin/avd"
+pid_file="$TRIM_PKGVAR/avd.pid"
+log="$TRIM_PKGVAR/avd.log"
 
-APP_NAME="${TRIM_APPNAME:-jimuqu-avd-native}"
-SHARE_ROOT="/var/apps/${APP_NAME}/shares/${APP_NAME}"
-CONFIG_DIR="${SHARE_ROOT}/config"
-DATA_DIR="${SHARE_ROOT}/data"
-CONFIG_FILE="${CONFIG_DIR}/config.json"
-LOG_FILE="${TRIM_PKGVAR}/avd.log"
-PID_FILE="${TRIM_PKGVAR}/avd.pid"
-AVD_BIN="${TRIM_APPDEST}/bin/avd"
-
-log_msg() {
-    mkdir -p "${TRIM_PKGVAR}"
-    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"
-    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
-        echo "$1" >> "$TRIM_TEMP_LOGFILE"
-    fi
+fail() {
+    echo "$1" >> "$log"
+    echo "$1" >> "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+    exit 1
 }
 
-prepare_runtime_dirs() {
-    mkdir -p "$CONFIG_DIR" "$DATA_DIR" "${TRIM_PKGVAR}"
-
-    if [ ! -f "$CONFIG_FILE" ]; then
-        cp "${TRIM_APPDEST}/config/config.json" "$CONFIG_FILE"
-        log_msg "created default config: $CONFIG_FILE"
-    fi
+running() {
+    [[ -r "$pid_file" ]] && read -r pid < "$pid_file" &&
+        [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef $bin ]]
 }
 
-read_pid() {
-    if [ -r "$PID_FILE" ]; then
-        head -n 1 "$PID_FILE" | tr -d '[:space:]'
-    fi
-}
-
-check_process() {
-    pid="$1"
-    if [ -z "$pid" ]; then
-        return 1
-    fi
-    kill -0 "$pid" >/dev/null 2>&1
-}
-
-status_process() {
-    pid="$(read_pid)"
-    check_process "$pid"
-}
-
-start_process() {
-    prepare_runtime_dirs
-
-    if ! command -v /usr/bin/ffmpeg >/dev/null 2>&1; then
-        log_msg "ffmpeg not found at /usr/bin/ffmpeg"
-        return 1
-    fi
-
-    if status_process; then
-        log_msg "process already running, pid=$(read_pid)"
-        return 0
-    fi
-
-    chmod +x "$AVD_BIN"
-    cd "$TRIM_APPDEST" || return 1
-
-    log_msg "starting avd"
-    AVD_PROXY="${AVD_PROXY:-}" "$AVD_BIN" -config "$CONFIG_FILE" >> "$LOG_FILE" 2>&1 &
-    printf "%s" "$!" > "$PID_FILE"
-    log_msg "started avd, pid=$!"
-    return 0
-}
-
-stop_process() {
-    pid="$(read_pid)"
-
-    if ! check_process "$pid"; then
-        rm -f "$PID_FILE"
-        log_msg "process not running"
-        return 0
-    fi
-
-    log_msg "stopping avd, pid=$pid"
-    kill -TERM "$pid" >/dev/null 2>&1 || true
-
-    for _ in $(seq 1 30); do
-        if ! check_process "$pid"; then
-            rm -f "$PID_FILE"
-            log_msg "stopped avd"
-            return 0
+stop() {
+    if running; then
+        kill -TERM "$pid" || return 1
+        for ((i=0; i<100; i++)); do
+            running || break
+            sleep 0.1
+        done
+        if running; then
+            kill -KILL "$pid"
         fi
-        sleep 1
+    fi
+    rm -f "$pid_file"
+}
+
+ready() (
+    exec 3<>"/dev/tcp/127.0.0.1/$TRIM_SERVICE_PORT" || exit 1
+    printf 'HEAD / HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
+    read -rt 1 -u 3 response && [[ $response == HTTP/*" 200 "* ]]
+)
+
+start() {
+    running && return 0
+    local share="${TRIM_DATA_SHARE_PATHS%%:*}"
+    [[ -d "$share" && -w "$share" ]] || fail "无法写入影片共享目录 $share"
+    [[ -s "$TRIM_PKGVAR/password" ]] || fail "请在应用设置中配置访问密码"
+    [[ -s "$TRIM_APPDEST/web/dist/index.html" ]] || fail "网页文件缺失"
+    [[ -x "$bin" && -x "$TRIM_APPDEST/bin/concord" ]] || fail "应用程序缺失或没有执行权限"
+    for tool in ffmpeg ffprobe; do
+        "$tool" -version >/dev/null 2>&1 || fail "系统无法运行 $tool"
     done
 
-    log_msg "force killing avd, pid=$pid"
-    kill -KILL "$pid" >/dev/null 2>&1 || true
-    rm -f "$PID_FILE"
-    return 0
+    cd "$TRIM_PKGVAR"
+    export HOME="$TRIM_PKGHOME"
+    export XDG_CONFIG_HOME="$HOME/.config"
+    install -d -m 700 "$XDG_CONFIG_HOME" || fail "无法创建代理配置目录"
+    mkdir -p library "$share/videos" "$share/.partial"
+    chmod 700 library
+    ln -sfnT "$share/videos" library/videos
+    ln -sfnT "$share/.partial" library/temp
+    unset wizard_password
+    AVD_WEB="$TRIM_APPDEST/web/dist" AVD_PASSWORD="$(<password)" \
+        "$bin" --bind "0.0.0.0:$TRIM_SERVICE_PORT" </dev/null >> "$log" 2>&1 &
+    printf '%s\n' "$!" > "$pid_file"
+    for ((i=0; i<160; i++)); do
+        sleep 0.25
+        running || break
+        ready 2>/dev/null && return 0
+    done
+    stop
+    fail "AVD 启动失败，请检查端口 $TRIM_SERVICE_PORT 和日志 $log"
 }
 
 case "${1:-}" in
-start)
-    start_process
-    ;;
-stop)
-    stop_process
-    ;;
-status)
-    if status_process; then
-        exit 0
-    else
-        exit 3
-    fi
-    ;;
-*)
-    exit 1
-    ;;
+    start) start ;;
+    stop) stop ;;
+    status) running || exit 3 ;;
+    *) exit 1 ;;
 esac

@@ -1,17 +1,12 @@
 #!/bin/bash
-set -u
-
-APP_NAME="${TRIM_APPNAME:-jimuqu-avd-native}"
-SHARE_ROOT="/var/apps/${APP_NAME}/shares/${APP_NAME}"
-CONFIG_DIR="${SHARE_ROOT}/config"
-DATA_DIR="${SHARE_ROOT}/data"
-
-mkdir -p "$CONFIG_DIR" "$DATA_DIR"
-
-if [ ! -f "$CONFIG_DIR/config.json" ]; then
-    cp "${TRIM_APPDEST}/config/config.json" "$CONFIG_DIR/config.json"
+set -eu
+export LC_ALL=C.UTF-8
+if [[ ! ${wizard_password:-} =~ [^[:space:]].{4,}[^[:space:]] ]]; then
+    echo "访问密码去除首尾空白后至少需要 6 位" >> "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+    exit 1
 fi
-
-chmod +x "${TRIM_APPDEST}/bin/avd"
-
-exit 0
+umask 077
+mkdir -p "$TRIM_PKGVAR"
+file="$(mktemp "$TRIM_PKGVAR/password.XXXXXXXX")"
+printf '%s' "$wizard_password" > "$file"
+mv -f "$file" "$TRIM_PKGVAR/password"
