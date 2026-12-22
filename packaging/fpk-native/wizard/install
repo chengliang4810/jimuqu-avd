@@ -1,0 +1,1 @@
+[{"stepTitle":"网页访问","items":[{"type":"password","field":"wizard_password","label":"访问密码（至少 6 位）","rules":[{"required":true,"message":"请输入访问密码"},{"pattern":"^.{6,}$","message":"密码至少 6 位"}]}]}]

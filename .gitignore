@@ -9,3 +9,10 @@ packaging/fpk-native/app/bin/avd
 data/auto-tasks.txt
 data/state.json
 data/videos/
+
+/target/
+/web/node_modules/
+/library/
+.env
+
+packaging/fpk-native/app/bin/concord

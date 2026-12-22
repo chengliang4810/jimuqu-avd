@@ -1,0 +1,13 @@
+{
+    ".url": {
+        "jimuqu-avd-native.Application": {
+            "title": "AVD",
+            "icon": "images/icon_{0}.png",
+            "type": "iframe",
+            "protocol": "http",
+            "port": "9860",
+            "url": "/",
+            "allUsers": false
+        }
+    }
+}

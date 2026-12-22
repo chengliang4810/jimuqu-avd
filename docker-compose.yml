@@ -1,17 +1,9 @@
 services:
   avd:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: avd
+    build: .
     restart: unless-stopped
+    ports: ["9860:9860"]
     environment:
-      AVD_PROXY: ${AVD_PROXY:-}
+      AVD_PASSWORD: ${AVD_PASSWORD:?请设置至少六位的访问密码}
     volumes:
-      - ./config:/app/config
-      - ./data:/app/data
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+      - ./library:/app/library
