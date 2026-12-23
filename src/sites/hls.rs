@@ -69,6 +69,17 @@ async fn fetch(
     Ok(bytes)
 }
 
+fn part_error(error: anyhow::Error, index: usize, total: usize) -> anyhow::Error {
+    if error.is::<AccessDenied>() {
+        return error;
+    }
+    anyhow::anyhow!(
+        "第 {}/{total} 个分片下载失败，{}，已保留已有分片",
+        index + 1,
+        network::error_message(error)
+    )
+}
+
 async fn part(
     client: &Client,
     url: &Url,
@@ -183,8 +194,11 @@ impl Vod {
             segments,
             duration,
         } = self;
-        progress.start(segments.len() as u64, false);
-        let first = part(client, &segments[0], referer, retries, progress).await?;
+        let total = segments.len();
+        progress.start(total as u64, false);
+        let first = part(client, &segments[0], referer, retries, progress)
+            .await
+            .map_err(|e| part_error(e, 0, total))?;
         let mut fingerprint = DefaultHasher::new();
         first.hash(&mut fingerprint);
         for line in manifest.lines().filter(|s| s.starts_with("#EXTINF:")) {
@@ -206,11 +220,11 @@ impl Vod {
             {
                 progress.advance(meta.len());
             } else {
-                work.push((path, url));
+                work.push((i, path, url));
             }
         }
         let mut jobs = JoinSet::new();
-        for (path, url) in work {
+        for (index, path, url) in work {
             if jobs.len() >= 5
                 && let Some(result) = jobs.join_next().await
             {
@@ -220,7 +234,9 @@ impl Vod {
             let referer = referer.to_owned();
             let traffic = progress.clone();
             jobs.spawn(async move {
-                let data = part(&client, &url, &referer, retries, &traffic).await?;
+                let data = part(&client, &url, &referer, retries, &traffic)
+                    .await
+                    .map_err(|e| part_error(e, index, total))?;
                 save(&path, &data)
             });
         }
@@ -261,4 +277,49 @@ fn save(path: &std::path::Path, data: &[u8]) -> Result<u64> {
     fs::write(&tmp, data)?;
     fs::rename(tmp, path)?;
     Ok(data.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn segment_failure_reports_position_and_keeps_cache() -> Result<()> {
+        let routes = Router::new()
+            .route("/one.ts", get(|| async { vec![0x47; 188] }))
+            .route("/two.ts", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/blocked.ts", get(|| async { StatusCode::FORBIDDEN }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let client = Client::builder().no_proxy().build()?;
+        let temp = env::temp_dir().join(Uuid::new_v4().to_string());
+        let dir = temp.to_str().unwrap();
+        for failed in ["two.ts", "blocked.ts"] {
+            let vod = Vod {
+                segments: vec![base.join("one.ts")?, base.join(failed)?],
+                duration: 12.0,
+                manifest: String::new(),
+            };
+            let result = vod
+                .cache(&client, base.as_str(), dir, 0, &Progress::default())
+                .await;
+            let Err(error) = result else {
+                panic!("不完整的分片不应进入合并")
+            };
+            if failed == "two.ts" {
+                assert!(error.to_string().contains("第 2/2 个分片"));
+                assert!(error.to_string().contains("HTTP 503"));
+            } else {
+                assert!(error.is::<AccessDenied>());
+            }
+        }
+        let cache = temp.with_extension("parts");
+        let folder = fs::read_dir(&cache)?.next().unwrap()?.path();
+        assert_eq!(fs::read(folder.join("0.ts"))?, vec![0x47; 188]);
+        assert!(!folder.join("1.ts").exists());
+        fs::remove_dir_all(cache)?;
+        server.abort();
+        Ok(())
+    }
 }

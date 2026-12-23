@@ -22,19 +22,119 @@ cpSync(bundle ? join(bundle, "web/dist") : "dist", join(cwd, "web/dist"), {
 const root = join(cwd, "library/videos");
 const selected = join(cwd, "影视资料 空间", "资料".repeat(32));
 mkdirSync(selected, { recursive: true });
-const server = spawn(bin, ["--bind", "127.0.0.1:19861"], {
-  cwd,
-  env: {
-    ...process.env,
-    AVD_PASSWORD: password,
-    TRIM_DATA_SHARE_PATHS: join(cwd, "library"),
-    TRIM_DATA_ACCESSIBLE_PATHS: [selected, join(cwd, "未挂载")].join(delimiter),
-  },
-  stdio: "inherit",
-});
+function startServer(pass) {
+  return spawn(bin, ["--bind", "127.0.0.1:19861"], {
+    cwd,
+    env: {
+      ...process.env,
+      AVD_PASSWORD: pass,
+      TRIM_DATA_SHARE_PATHS: join(cwd, "library"),
+      TRIM_DATA_ACCESSIBLE_PATHS: [selected, join(cwd, "未挂载")].join(
+        delimiter,
+      ),
+    },
+    stdio: "inherit",
+  });
+}
+let server = startServer(password);
+async function ready() {
+  for (let i = 0; i < 100; i++) {
+    if (server.exitCode !== null) throw Error("AVD 启动失败");
+    if ((await fetch(url).catch(() => null))?.ok) return;
+    await new Promise((r) => setTimeout(r, 75));
+  }
+  throw Error("AVD 启动超时");
+}
+async function restart(pass) {
+  const closed = new Promise((resolve) => server.once("exit", resolve));
+  server.kill();
+  await closed;
+  server = startServer(pass);
+  await ready();
+}
+const options = { channel: win ? "chrome" : undefined };
+async function checkLogin() {
+  const profile = join(cwd, "browser");
+  const open = () =>
+    chromium.launchPersistentContext(profile, {
+      ...options,
+      viewport: { width: 390, height: 844 },
+    });
+  let context = await open();
+  async function visit() {
+    const page = context.pages()[0] || (await context.newPage());
+    page.setDefaultTimeout(6500);
+    await page.goto(url);
+    return page;
+  }
+  const signedIn = (page) => page.getByRole("button", { name: "退出登录" });
+  const login = async (page, remember) => {
+    const toggle = page.getByRole("checkbox", {
+      name: "在此设备上保持登录 30 天",
+    });
+    assert.equal(await toggle.isChecked(), true);
+    if (!remember) await toggle.uncheck();
+    await page.locator("input[name=pass]").fill(password);
+    await page.getByRole("button", { name: "进入", exact: true }).click();
+    await signedIn(page).waitFor();
+  };
+  try {
+    let page = await visit();
+    await page.getByRole("checkbox").waitFor();
+    await page.screenshot({ path: join(tmpdir(), "avd-sign-in.png") });
+    await login(page, true);
+    const [cookie] = (await context.cookies(url)).filter(
+      (c) => c.name === "avd",
+    );
+    assert(cookie.httpOnly && cookie.sameSite === "Strict");
+    assert(Math.abs(cookie.expires - Date.now() / 1000 - 30 * 86400) < 60);
+    assert(!(await page.evaluate(() => document.cookie)).includes("avd="));
+    await context.close();
+    await restart(password);
+    context = await open();
+    page = await visit();
+    await signedIn(page).waitFor();
+    await signedIn(page).click();
+    await page.locator("input[name=pass]").waitFor();
+    assert.equal((await page.request.get(url + "/api/state")).status(), 401);
+    assert.equal(
+      (await context.cookies(url)).filter((c) => c.name === "avd").length,
+      0,
+    );
+    const sessions = new DatabaseSync(join(cwd, "library/avd.db"));
+    assert.equal(
+      sessions.prepare("select count(*) as n from sessions").get().n,
+      0,
+    );
+    await login(page, false);
+    assert.equal(
+      (await context.cookies(url)).find((c) => c.name === "avd").expires,
+      -1,
+    );
+    await context.close();
+    context = await open();
+    page = await visit();
+    await page.locator("input[name=pass]").waitFor();
+    await login(page, true);
+    sessions.exec("update sessions set expires=0");
+    await page.reload();
+    await page.locator("input[name=pass]").waitFor();
+    await login(page, true);
+    sessions.close();
+    await restart(randomUUID());
+    await page.reload();
+    await page.locator("input[name=pass]").waitFor();
+    await restart(password);
+    console.log("LOGIN E2E PASS");
+  } finally {
+    await context.close();
+  }
+}
 let browser;
 try {
-  browser = await chromium.launch({ channel: win ? "chrome" : undefined });
+  await ready();
+  await checkLogin();
+  browser = await chromium.launch(options);
   const p = await browser.newPage({ viewport: { width: 1366, height: 768 } });
   p.setDefaultTimeout(6000);
   p.on("pageerror", (e) => console.error(e));
@@ -52,7 +152,7 @@ try {
     ).status(),
     401,
   );
-  await p.locator("input").fill(password);
+  await p.locator("input[name=pass]").fill(password);
   const click = (name) => (
     console.log(name),
     p.getByRole("button", { name, exact: true }).first().click()
@@ -66,12 +166,18 @@ try {
         const rect = (selector) =>
           document.querySelector(selector).getBoundingClientRect();
         const sidebar = rect("aside");
+        const logo = rect("aside strong");
+        const signOut = rect("aside .sign-out");
         const start = sidebar.bottom <= rect("main").top ? 0 : sidebar.right;
         const end = document.documentElement.clientWidth;
         const header = rect("header");
         const body = rect("main > :nth-child(2)");
         return {
           overflow: document.documentElement.scrollWidth - end,
+          signOutPlaced:
+            sidebar.bottom <= rect("main").top
+              ? signOut.left >= logo.right && signOut.top < logo.bottom
+              : signOut.top >= rect("nav").bottom,
           center: header.left - start - (end - header.right),
           bodyCenter: body.left + body.right - header.left - header.right,
           inset: body.left - header.left,
@@ -79,6 +185,7 @@ try {
       });
       const report = JSON.stringify({ name, width, ...bounds });
       assert(bounds.overflow <= 0, report);
+      assert(bounds.signOutPlaced, report);
       assert(Math.abs(bounds.center) < 1, report);
       assert(Math.abs(bounds.bodyCenter) < 1, report);
       if (name !== "library") assert(Math.abs(bounds.inset) < 1, report);
@@ -93,6 +200,10 @@ try {
   await click("运行日志");
   await p.getByText("暂无运行记录").waitFor();
   await click("下载设置");
+  assert.equal(
+    await p.getByRole("combobox", { name: "版本保留策略" }).inputValue(),
+    "preferred",
+  );
   const folder = p.getByRole("combobox", { name: "影片存储目录" });
   await folder.waitFor();
   assert.equal(await folder.inputValue(), "");
@@ -312,7 +423,14 @@ try {
   );
   await click("关闭");
   await click("清空搜索");
+  await p
+    .locator('.gridbox img[src*="TEST-01-U-C"]')
+    .waitFor({ state: "attached" });
   await p.getByText("播放检测").click();
+  assert.equal(
+    await p.locator('.versions [aria-pressed="true"] span').first().innerText(),
+    "无码流出 · 中文字幕",
+  );
   for (const [kind, label] of [
     ["M", "有码"],
     ["U", "无码流出"],

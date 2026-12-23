@@ -171,7 +171,6 @@ struct Movie {
     #[serde(flatten)]
     version: Version,
     bytes: u64,
-    resolution: String,
     duration: u64,
     title: String,
     plot: String,
@@ -430,6 +429,9 @@ impl Detail {
     pub fn title(&self) -> &str {
         &self.movie.title
     }
+    pub fn resolution(&self) -> &str {
+        &self.movie.version.resolution
+    }
 }
 
 pub async fn detail(client: &Client, url: &str, hint: &str) -> Result<Detail> {
@@ -460,7 +462,10 @@ impl Source<'_> {
         } else {
             Ok(None)
         };
-        movie.version = Version::detect(raw, site, hint, &movie.title, &movie.genres);
+        movie.version = Version {
+            resolution: movie.version.resolution,
+            ..Version::detect(raw, site, hint, &movie.title, &movie.genres)
+        };
         Ok(Detail {
             movie,
             url: url.to_owned(),
@@ -501,6 +506,16 @@ pub async fn download(
         .or(embedded)
         .ok_or_else(|| anyhow::anyhow!("详情页未提供公开视频地址"))?;
 
+    if c.policy == Policy::Preferred
+        && saved
+            .iter()
+            .any(|(_, v)| v.file == m.version.file && m.version.higher_quality(v) && v.available())
+    {
+        // 保留已入库文件，高画质副本使用独立目录。
+        m.version
+            .file
+            .push_str(&format!("~{}", m.version.resolution));
+    }
     if saved
         .iter()
         .any(|(_, v)| (v.file == m.version.file || v.beats(&m.version, c)) && v.available())
@@ -619,7 +634,8 @@ mod tests {
             "videoSources":[
                 {"type":"raw_1080p","url":"https://media.example/original","priority":90},
                 {"type":"uc-u_720p","url":"https://media.example/low","priority":80},
-                {"type":"uc-ltx_1080p","url":"https://media.example/ai","priority":60}
+                {"type":"uc-ltx_1080p","url":"https://media.example/hd","priority":100},
+                {"type":"uc_4k","url":"https://media.example/ai","priority":1}
             ]
         });
         let payload = json!([
@@ -903,6 +919,15 @@ mod tests {
             .status()
             .await?;
         ensure!(status.success(), "ffmpeg");
+        // 只改变第二个 TS 分片的连续计数器，模拟边界不连续但帧数据完好的来源。
+        let segment = root.join("video1.woff2");
+        let mut packets = fs::read(&segment)?;
+        for packet in packets.as_chunks_mut::<188>().0 {
+            if packet[0] == 0x47 && packet[1] & 0x1f == 1 && packet[2] == 0 {
+                packet[3] = (packet[3] & 0xf0) | (packet[3].wrapping_add(1) & 0x0f);
+            }
+        }
+        fs::write(segment, packets)?;
         let detail = format!("{base}/videos/test-01/");
         fs::create_dir_all(root.join("videos/test-01"))?;
         fs::write(
@@ -1043,7 +1068,10 @@ mod tests {
         let second = collect(
             &net.client,
             &net.proxy,
-            &c,
+            &Config {
+                policy: Policy::All,
+                ..c.clone()
+            },
             Source {
                 raw: &raw,
                 url: &detail,

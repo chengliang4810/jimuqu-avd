@@ -15,12 +15,13 @@ import {
   RefreshCw,
   Play,
   LockKeyhole,
+  LogOut,
   Clapperboard,
   ExternalLink,
   X,
 } from "lucide-react";
 import { Button } from "./button";
-import { fileSize, Movie } from "./movie";
+import { fileSize, Movie, quality } from "./movie";
 import { ListSearch, Pagination, useList } from "./list";
 import { Storage } from "./storage";
 import "./style.css";
@@ -195,11 +196,18 @@ function AddMovie({ submit, busy }) {
   );
 }
 async function post(op, value) {
-  const res = await fetch(op === "login" ? "/login" : "/api/" + op, {
+  const path =
+    op === "login"
+      ? "/login?remember=" + value.remember
+      : op === "logout"
+        ? "/logout"
+        : "/api/" + op;
+  const res = await fetch(path, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(value),
+    body: JSON.stringify(op === "login" ? value.password : value),
   });
+  if (op === "logout" && res.status === 401) return res;
   if (!res.ok)
     throw Error(res.status === 401 ? "访问密码错误" : await res.text());
   return res;
@@ -286,6 +294,10 @@ function App() {
       }
       const r = await post(op, value);
       if (op === "login") msg("");
+      if (op === "logout") {
+        window.location.reload();
+        return;
+      }
       if (op === "refresh") {
         const versions = await (await post("movie", current.meta.code)).json();
         play((previous) => previous && { ...previous, versions });
@@ -313,6 +325,7 @@ function App() {
     }
   }
   const toast = notice && <output>{notice}</output>;
+  if (state === undefined) return toast || null;
   if (!state || !c)
     return (
       <section className="login">
@@ -320,7 +333,11 @@ function App() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              send("login", e.target.pass.value);
+              const fields = e.currentTarget.elements;
+              send("login", {
+                password: fields.pass.value,
+                remember: fields.remember.checked,
+              });
             }}
           >
             <Logo />
@@ -335,6 +352,10 @@ function App() {
                 type="password"
                 placeholder="输入启动时设置的密码"
               />
+            </label>
+            <label className="remember-login">
+              <input type="checkbox" name="remember" defaultChecked />
+              在此设备上保持登录 30 天
             </label>
             <Button disabled={busy}>
               <LockKeyhole />
@@ -422,6 +443,16 @@ function App() {
             );
           })}
         </nav>
+        <Button
+          type="button"
+          variant="ghost"
+          className="sign-out"
+          disabled={busy}
+          onClick={() => send("logout")}
+        >
+          <LogOut />
+          退出登录
+        </Button>
         <small>AVD &nbsp; / &nbsp; 2.0</small>
       </aside>
       <main>
@@ -465,7 +496,9 @@ function App() {
                     </div>
                     <b>{j.title}</b>
                     <small>
-                      {j.code} · {j.labels.length} 个版本
+                      {j.code}
+                      {j.resolution ? " · " + quality(j.resolution) : ""} ·{" "}
+                      {j.labels.length} 个版本
                     </small>
                     <span className="edition-labels">
                       {[
@@ -497,7 +530,12 @@ function App() {
                       <div className="task-title">{j.title}</div>
                     )}
                     <p>
-                      {[j.site, j.label, status[j.status]]
+                      {[
+                        j.site,
+                        j.label,
+                        quality(j.resolution),
+                        status[j.status],
+                      ]
                         .filter(Boolean)
                         .join(" · ")}
                     </p>
@@ -562,7 +600,7 @@ function App() {
               )
                 return;
               if (
-                c.policy !== "all" &&
+                !["all", "preferred"].includes(c.policy) &&
                 (c.policy !== state.config.policy ||
                   c.order.join() !== state.config.order.join()) &&
                 !confirm(
@@ -582,7 +620,7 @@ function App() {
                 </section>
                 <section>
                   <h2>自动扫描</h2>
-                  <p>定期扫描已开启的分类，同一番号的不同版本分别下载。</p>
+                  <p>定期扫描已开启的分类，按下载设置中的版本策略选择影片。</p>
                   {field("minutes", "扫描间隔（分钟）", "number", 1, 1440)}
                 </section>
               </div>
@@ -758,6 +796,9 @@ function App() {
                         value={c.policy}
                         onChange={(e) => set({ ...c, policy: e.target.value })}
                       >
+                        <option value="preferred">
+                          无码优先，同版本优先 4K
+                        </option>
                         <option value="all">全部保留，同版本去重</option>
                         <option value="uncensored">无码流出优先</option>
                         <option value="chinese">中文字幕优先</option>
@@ -795,9 +836,15 @@ function App() {
                       </>
                     )}
                     <p>
-                      {c.policy === "all"
-                        ? "同一番号按版本类型和字幕区分，清晰度不参与去重。"
-                        : "高优先级版本下载成功后，自动删除同番号的低优先级版本。相同优先级及待确认版本分别保留。"}
+                      {c.policy === "preferred"
+                        ? "同一番号优先下载无码流出，其次是 AI 去码，最后是有码。已有更优版本时跳过低优先级任务，已保存的影片会保留。"
+                        : c.policy === "all"
+                          ? "同一番号按版本类型和字幕区分，同版本不重复下载。"
+                          : "高优先级版本下载成功后，自动删除同番号的低优先级版本。相同优先级及待确认版本分别保留。"}
+                    </p>
+                    <p>
+                      同版本有多个片源时，依次选择 4K、1080p、720p
+                      和更低清晰度。
                     </p>
                     {field("avatars", "保存演员头像", "checkbox")}
                     {field(

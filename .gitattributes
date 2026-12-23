@@ -1,2 +1,3 @@
 packaging/fpk-native/cmd/* text eol=lf
+packaging/fpk-native/manifest text eol=lf
 scripts/pack-fpk-native.sh text eol=lf

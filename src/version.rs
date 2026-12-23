@@ -5,11 +5,18 @@ use regex::Regex;
 #[serde(rename_all = "lowercase")]
 pub enum Policy {
     #[default]
+    Preferred,
     All,
     Uncensored,
     Chinese,
     Custom,
 }
+// 队列和媒体库使用相同的版本、画质顺序。
+pub const PREFERRED_ORDER: &str =
+    "case json_extract(meta,'$.kind')
+       when 'U' then 4 when 'A' then 3 when 'X' then 2 when 'M' then 0
+       else case json_extract(meta,'$.hint') when 'getav' then 3 when 'jable' then 0 else 1 end end desc,
+     cast(json_extract(meta,'$.resolution') as integer) desc";
 pub const OPTIONS: [&str; 6] = ["U-C", "M-C", "A-C", "U", "M", "A"];
 pub fn order() -> Vec<String> {
     OPTIONS.iter().map(|s| s.to_string()).collect()
@@ -22,6 +29,8 @@ pub struct Version {
     pub sub: String,
     pub file: String,
     pub directory: Option<String>,
+    #[serde(default)]
+    pub resolution: String,
     pub label: String,
 }
 fn split(raw: &str) -> (&str, &str) {
@@ -135,6 +144,7 @@ impl Version {
             sub: sub.into(),
             file,
             directory: None,
+            resolution: String::new(),
             label,
         }
     }
@@ -149,7 +159,7 @@ impl Version {
             return None;
         }
         match c.policy {
-            Policy::All => None,
+            Policy::All | Policy::Preferred => None,
             Policy::Uncensored => Some(usize::from(self.kind == "U")),
             Policy::Chinese => Some(usize::from(self.sub == "C")),
             Policy::Custom => {
@@ -158,12 +168,36 @@ impl Version {
             }
         }
     }
-    pub fn beats(&self, other: &Self, c: &Config) -> bool {
-        self.code == other.code
+    fn quality(&self) -> Option<u16> {
+        self.resolution.strip_suffix('p')?.parse().ok()
+    }
+
+    pub fn higher_quality(&self, other: &Self) -> bool {
+        self.kind == other.kind
             && self
-                .preference(c)
-                .zip(other.preference(c))
+                .quality()
+                .zip(other.quality())
                 .is_some_and(|(a, b)| a > b)
+    }
+
+    pub fn beats(&self, other: &Self, c: &Config) -> bool {
+        if self.code != other.code {
+            return false;
+        }
+        if c.policy == Policy::Preferred {
+            let rank = |v: &Self| match v.kind.as_str() {
+                "U" => Some(3),
+                "A" => Some(2),
+                "M" => Some(1),
+                _ => None,
+            };
+            return rank(self)
+                .zip(rank(other))
+                .is_some_and(|(a, b)| a > b || (a == b && self.higher_quality(other)));
+        }
+        self.preference(c)
+            .zip(other.preference(c))
+            .is_some_and(|(a, b)| a > b)
     }
 }
 pub fn saved(db: &Connection, code: &str) -> Result<Vec<(String, Version)>> {
@@ -178,4 +212,46 @@ pub fn saved(db: &Connection, code: &str) -> Result<Vec<(String, Version)>> {
         Ok((id, serde_json::from_str(&meta)?))
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferred_ranks_edition_then_resolution() {
+        let c = Config::default();
+        let video = |kind: &str, quality: &str| Version {
+            code: "TEST-01".into(),
+            kind: kind.into(),
+            sub: "Q".into(),
+            resolution: quality.into(),
+            ..Default::default()
+        };
+        let uncensored = video("U", "720p");
+        let ai_4k = video("A", "2160p");
+        let ai_hd = video("A", "1080p");
+        let other = video("M", "2160p");
+        assert!(uncensored.beats(&ai_4k, &c));
+        assert!(ai_4k.beats(&ai_hd, &c));
+        assert!(ai_hd.beats(&other, &c));
+        assert!(!other.beats(&ai_hd, &c));
+        assert!(!ai_hd.beats(&ai_4k, &c));
+        assert!(!ai_hd.beats(&ai_hd, &c));
+        assert!(!ai_hd.beats(&video("A", ""), &c));
+        assert!(!ai_hd.beats(
+            &other,
+            &Config {
+                policy: Policy::All,
+                ..c.clone()
+            }
+        ));
+        assert!(!ai_4k.beats(
+            &Version {
+                code: "TEST-02".into(),
+                ..other
+            },
+            &c
+        ));
+    }
 }

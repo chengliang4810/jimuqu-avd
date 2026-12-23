@@ -213,7 +213,9 @@ async fn download_subscription(source: &str) -> Result<String> {
         } else {
             "网络传输中断"
         };
-        anyhow::anyhow!("下载订阅失败，{reason}。已重试一次，可稍后重试或粘贴 Clash YAML")
+        anyhow::Error::new(e.without_url()).context(format!(
+            "下载订阅失败，{reason}。已重试一次，可稍后重试或粘贴 Clash YAML"
+        ))
     })
 }
 

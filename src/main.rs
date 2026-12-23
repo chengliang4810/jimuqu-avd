@@ -1,5 +1,6 @@
 mod version;
 use version::{Policy, Version};
+mod auth;
 mod console;
 mod list;
 mod network;
@@ -56,7 +57,7 @@ impl Default for Config {
             retries: 2,
             retain: 0,
             directory: None,
-            policy: Policy::All,
+            policy: Policy::Preferred,
             order: version::order(),
             enrich: true,
             mode: "direct".into(),
@@ -83,9 +84,7 @@ impl LogEntry {
 struct App {
     db: Connection,
     c: Config,
-    password: String,
-    session: String,
-    attempts: Vec<std::time::Instant>,
+    auth: auth::Access,
     net: network::Net,
     preview: Option<Arc<network::Subscription>>,
     scan: bool,
@@ -124,7 +123,7 @@ impl App {
             "insert into jobs(id,site,url,status,meta) values(?,?,?,'queued',?)
              on conflict(id) do update set status='queued',attempts=0,error='',meta=excluded.meta,url=excluded.url
              where jobs.status in ('removed','skipped') and ?",
-            params![id, site, url, json!({"code":code,"hint":hint,"label":version.label,"title":title}).to_string(),manual],
+            params![id, site, url, json!({"code":code,"hint":hint,"kind":version.kind,"label":version.label,"title":title}).to_string(),manual],
         )?;
         if added == 0 && !manual && !title.is_empty() {
             self.db.execute(
@@ -160,7 +159,7 @@ impl App {
         Ok(())
     }
     fn prune(&self, changed: Option<&str>) -> Result<()> {
-        if self.c.policy != Policy::All {
+        if !matches!(self.c.policy, Policy::All | Policy::Preferred) {
             let mut st=self.db.prepare("select distinct json_extract(meta,'$.code') from jobs where status='done' and json_extract(meta,'$.code') is not null and (?1 is null or json_extract(meta,'$.code')=?1)")?;
             for code in st.query_map([changed], |r| r.get::<_, String>(0))? {
                 let versions = version::saved(&self.db, &code?)?;
@@ -186,44 +185,6 @@ impl App {
         }
         Ok(())
     }
-}
-async fn auth(State(a): State<Shared>, req: Request, next: Next) -> Response {
-    let cookie = format!("avd={}", a.lock().await.session);
-    if !req
-        .headers()
-        .get("cookie")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.split(';').any(|v| v.trim() == cookie))
-    {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    next.run(req).await
-}
-async fn login(State(a): State<Shared>, Json(pass): Json<String>) -> Response {
-    let mut app = a.lock().await;
-    app.attempts
-        .retain(|t| t.elapsed() < Duration::from_secs(60));
-    if app.attempts.len() >= 12 {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            "密码错误次数过多，请一分钟后重试",
-        )
-            .into_response();
-    }
-    if pass != app.password {
-        app.attempts.push(std::time::Instant::now());
-        drop(app);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    (
-        [(
-            "set-cookie",
-            format!("avd={}; Path=/; HttpOnly; SameSite=Strict", app.session),
-        )],
-        "ok",
-    )
-        .into_response()
 }
 fn reply(r: Result<Value>) -> Response {
     match r {
@@ -398,6 +359,45 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
     }
     Ok(json!(true))
 }
+fn retryable_subscription(c: &Config, error: &anyhow::Error) -> bool {
+    c.mode == "internal"
+        && error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_timeout() || e.is_connect())
+}
+
+async fn retry_subscription(a: Shared) {
+    for delay in [30, 90, 180] {
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        let config = {
+            let app = a.lock().await;
+            if !app.net.offline {
+                return;
+            }
+            app.c.clone()
+        };
+        let result = network::open(&config, None).await;
+        let mut app = a.lock().await;
+        if !app.net.offline || app.c != config {
+            return;
+        }
+        match result {
+            Ok(net) => {
+                app.net = net;
+                app.scan = true;
+                app.log("订阅已恢复，继续处理下载队列".into());
+                return;
+            }
+            Err(e) => {
+                app.log(format!("订阅重连失败 · {e}"));
+                if !retryable_subscription(&config, &e) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 async fn worker(a: Shared) -> Result<()> {
     let mut next = tokio::time::Instant::now();
     loop {
@@ -413,7 +413,7 @@ async fn worker(a: Shared) -> Result<()> {
             let client = app.net.client.clone();
             let state = a.clone();
             tokio::spawn(async move {
-                for (enabled, url) in [(c.jable, sites::JABLE), (c.getav, sites::GETAV)] {
+                for (enabled, url) in [(c.getav, sites::GETAV), (c.jable, sites::JABLE)] {
                     if !enabled {
                         continue;
                     }
@@ -444,12 +444,12 @@ async fn worker(a: Shared) -> Result<()> {
         }
         while app.running.len() < app.c.parallel {
             let job = app.db.query_row(
-                "select id,url,attempts,json_extract(meta,'$.code'),json_extract(meta,'$.hint'),
+                &format!("select id,url,attempts,json_extract(meta,'$.code'),json_extract(meta,'$.hint'),
                  case when json_type(meta,'$.directory') is null and attempts=0 and json_type(meta,'$.progress') is null
                  then ?1 else json_extract(meta,'$.directory') end
                  from jobs j where status='queued' and not exists(
                    select 1 from jobs r where r.status='running' and json_extract(r.meta,'$.code')=json_extract(j.meta,'$.code'))
-                 order by attempts,rowid limit 1", [&app.c.directory],
+                 order by attempts,{},rowid limit 1", version::PREFERRED_ORDER), [&app.c.directory],
                 |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,
                     r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?)));
             let (id, url, n, code, hint, directory) = match job {
@@ -476,15 +476,15 @@ async fn worker(a: Shared) -> Result<()> {
                         storage::check(path).await?;
                     }
                     let detail = sites::detail(&client, &url, &hint).await?;
-                    if !detail.title().is_empty() {
-                        state.lock().await.db.execute(
-                            "update jobs set meta=json_set(meta,'$.title',?1) where id=?2 and status='running'
-                             and json_extract(meta,'$.title') is not ?1",
-                            params![detail.title(), id],
-                        )?;
-                    }
+                    state.lock().await.db.execute(
+                        "update jobs set meta=json_set(meta,
+                           '$.title',coalesce(nullif(?1,''),json_extract(meta,'$.title')),
+                           '$.resolution',nullif(?2,'')) where id=?3 and status='running'",
+                        params![detail.title(), detail.resolution(), id],
+                    )?;
                     sites::download(&client, &proxy, &c, detail, &saved, &updates).await
-                }.await;
+                }
+                .await;
                 let mut app = state.lock().await;
                 app.running.remove(&id);
                 let (status, meta, error) = match result {
@@ -552,6 +552,7 @@ async fn main() -> Result<()> {
  create index if not exists job_queue on jobs(status,json_extract(meta,'$.code'));
  update jobs set status='queued',attempts=max(0,attempts-1),meta=json_set(meta,'$.directory',json_extract(meta,'$.directory')) where status='running';")?;
     list::create_indexes(&db)?;
+    let auth = auth::Access::new(password, &db)?;
     use rusqlite::OptionalExtension;
     let mut c: Config = db
         .query_row("select value from settings where id=1", [], |r| {
@@ -566,11 +567,18 @@ async fn main() -> Result<()> {
         c.proxy = proxy
     }
     let mut logs = vec![];
+    let mut reconnect = false;
     let net = match network::open(&c, None).await {
         Ok(n) => n,
         Err(e) => {
+            reconnect = retryable_subscription(&c, &e);
+            let action = if reconnect {
+                "将自动重试订阅"
+            } else {
+                "请重新保存网络设置"
+            };
             logs.push(LogEntry::record(format!(
-                "代理初始化失败，任务已暂停，请重新保存网络设置 · {e}"
+                "代理初始化失败，任务已暂停，{action} · {e}"
             )));
             network::offline()?
         }
@@ -578,15 +586,16 @@ async fn main() -> Result<()> {
     let app = Arc::new(Mutex::new(App {
         db,
         c,
-        password,
+        auth,
         net,
         preview: None,
-        session: Uuid::new_v4().to_string(),
-        attempts: vec![],
         scan: true,
         logs,
         running: Default::default(),
     }));
+    if reconnect {
+        tokio::spawn(retry_subscription(app.clone()));
+    }
     let router = Router::new()
         .route(
             "/api/state",
@@ -595,8 +604,9 @@ async fn main() -> Result<()> {
         .route("/api/list", get(list::read))
         .route("/api/{op}", post(command))
         .route("/media/{file}/{*asset}", get(storage::media))
-        .layer(middleware::from_fn_with_state(app.clone(), auth))
-        .route("/login", post(login))
+        .route("/logout", post(auth::logout))
+        .layer(middleware::from_fn_with_state(app.clone(), auth::require))
+        .route("/login", post(auth::login))
         .fallback_service(ServeDir::new(
             env::var("AVD_WEB").unwrap_or("web/dist".into()),
         ))

@@ -51,7 +51,6 @@ pub async fn refresh(client: &Client, c: &Config, url: &str, saved: &str) -> Res
     let mut m = Movie {
         version: old.version,
         bytes: old.bytes,
-        resolution: old.resolution,
         duration: old.duration,
         portraits: vec![Default::default(); old.actors.len()],
         actors: old.actors,

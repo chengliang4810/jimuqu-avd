@@ -79,7 +79,8 @@ impl ListQuery {
                 let mut stmt = tx.prepare(&format!(
                     "select id,site,url,status,error,json_extract(meta,'$.code'),
                             json_extract(meta,'$.title'),json_extract(meta,'$.label'),
-                            case when status='paused' then json_extract(meta,'$.progress') end
+                            case when status='paused' then json_extract(meta,'$.progress') end,
+                            json_extract(meta,'$.resolution')
                      from jobs where rowid in (
                        select rowid from {from} order by rowid desc limit ?2 offset ?3
                      ) order by rowid desc"
@@ -91,30 +92,44 @@ impl ListQuery {
                     Ok(json!({
                         "id":text(0)?, "site":text(1)?, "url":text(2)?, "status":text(3)?,
                         "error":text(4)?, "code":text(5)?, "title":field(6)?, "label":field(7)?,
-                        "progress":progress
+                        "progress":progress, "resolution":field(9)?
                     }))
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             }
             View::Library => {
                 let mut stmt = tx.prepare(&format!(
-                    "select j.id,json_extract(j.meta,'$.code'),json_extract(j.meta,'$.title'),
+                    "with page as (
+                        select {CODE} as code, max(rowid) as latest from {from}
+                        group by {CODE} order by latest desc limit ?2 offset ?3
+                     )
+                     select j.id,json_extract(j.meta,'$.code'),json_extract(j.meta,'$.title'),
                             json_extract(j.meta,'$.file'),
-                            (select json_group_array(json_extract(v.meta,'$.label') order by v.rowid desc)
-                             from jobs v where v.status='done' and json_extract(v.meta,'$.code')=json_extract(j.meta,'$.code'))
-                     from jobs j where j.rowid in (
-                        select max(rowid) as latest from {from} group by {CODE}
-                        order by latest desc limit ?2 offset ?3
-                     ) order by j.rowid desc"
+                            (select json_group_array(json_extract(meta,'$.label') order by {order}, rowid desc)
+                             from jobs where status='done' and json_extract(meta,'$.code')=page.code),
+                            json_extract(j.meta,'$.resolution')
+                     from page join jobs j on j.rowid=(
+                        select rowid from jobs where status='done' and json_extract(meta,'$.code')=page.code
+                            and (?1='' or instr({MOVIE},lower(?1)))
+                        order by {order}, rowid desc limit 1
+                     ) order by page.latest desc",
+                     order = version::PREFERRED_ORDER
                 ))?;
                 let rows = stmt.query_map(args, |r| {
                     let text = |i| r.get::<_, String>(i);
-                    Ok((text(0)?, text(1)?, text(2)?, text(3)?, text(4)?))
+                    Ok((
+                        text(0)?,
+                        text(1)?,
+                        text(2)?,
+                        text(3)?,
+                        text(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
                 })?;
                 rows.map(|row| {
-                    let (id, code, title, file, labels) = row?;
+                    let (id, code, title, file, labels, resolution) = row?;
                     let labels = serde_json::from_str::<Vec<String>>(&labels)?;
-                    Ok(json!({"id":id,"code":code,"title":title,"file":file,"labels":labels}))
+                    Ok(json!({"id":id,"code":code,"title":title,"file":file,"labels":labels,"resolution":resolution}))
                 })
                 .collect::<Result<Vec<_>>>()?
             }
@@ -124,10 +139,11 @@ impl ListQuery {
 }
 
 pub fn versions(db: &Connection, code: &str) -> Result<Value> {
-    let mut stmt = db.prepare(
+    let mut stmt = db.prepare(&format!(
         "select id,site,meta from jobs where status='done' and json_extract(meta,'$.code')=?
-         order by rowid desc",
-    )?;
+         order by {},rowid desc",
+        version::PREFERRED_ORDER
+    ))?;
     let entries = stmt
         .query_map([code], |r| {
             Ok((

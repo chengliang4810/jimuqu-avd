@@ -56,27 +56,40 @@ pub(super) async fn merge(
     local: bool,
 ) -> Result<()> {
     let mut cmd = source_command("ffmpeg", url, proxy, timeout, local)?;
-    cmd.args(["-nostdin", "-y", "-xerror"]);
+    cmd.args(["-nostdin", "-y"]);
+    // 完整缓存的 TS 分片可能在边界重置连续计数器，封装后再校验视频。
+    if !local {
+        cmd.arg("-xerror");
+    }
     let output = cmd
         .args(["-i", input, "-c", "copy", "-movflags", "+faststart", video])
         .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| anyhow::anyhow!("无法启动 FFmpeg，{e}"))?;
-    if !output.status.success() {
+    if !output.status.success() || (local && !output.stderr.trim_ascii().is_empty()) {
         let message = String::from_utf8_lossy(&output.stderr);
         let reason = if message.contains("No space left") {
             "磁盘空间不足"
+        } else if message.contains("Permission denied") {
+            "没有读写权限"
+        } else if message.contains("Failed to open segment")
+            || message.contains("Error when loading")
+        {
+            "无法读取视频分片"
+        } else if message.contains("corrupt input packet") {
+            "视频流中存在异常数据包"
         } else if message.contains("Connection timed out") || message.contains("Connection reset") {
             "视频来源连接中断"
         } else if message.contains("Invalid data found") {
             "视频数据无效"
         } else if local {
-            "分片合并失败，已保留分片"
+            "分片合并失败"
         } else {
             "下载失败"
         };
-        anyhow::bail!("FFmpeg {reason}");
+        let retained = if local { "，已保留分片" } else { "" };
+        anyhow::bail!("FFmpeg {reason}{retained}");
     }
 
     Ok(())
@@ -159,13 +172,16 @@ pub(super) async fn verify(
         .output()
         .await
         .map_err(|e| anyhow::anyhow!("无法启动 ffprobe，{e}"))?;
-    ensure!(probe.status.success(), "视频文件校验失败");
+    ensure!(
+        probe.status.success() && probe.stderr.trim_ascii().is_empty(),
+        "视频文件校验失败"
+    );
     let info: Value = serde_json::from_slice(&probe.stdout)?;
     let height = info["streams"][0]["height"]
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(|| anyhow::anyhow!("未找到有效视频轨道"))?;
-    m.resolution = format!("{height}p");
+    m.version.resolution = format!("{height}p");
     let seconds = info["format"]["duration"]
         .as_str()
         .and_then(|n| n.parse::<f64>().ok())
@@ -184,6 +200,53 @@ pub(super) async fn verify(
             expected,
             data.duration
         );
+    }
+    if cached.is_some() {
+        verify_playback(video, seconds).await?;
+    }
+    Ok(())
+}
+
+async fn verify_playback(video: &str, seconds: f64) -> Result<()> {
+    for position in [0.0, seconds * 0.5, (seconds - 2.0).max(0.0)] {
+        let output = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-xerror",
+                "-protocol_whitelist",
+                "file",
+                "-threads",
+                "2",
+                "-ss",
+                &format!("{position:.3}"),
+                "-f",
+                "mov",
+                "-i",
+                video,
+                "-t",
+                "2",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-abort_on",
+                "empty_output",
+                "-f",
+                "null",
+                "-",
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        ensure!(
+            output.status.success() && output.stderr.trim_ascii().is_empty(),
+            "视频在第 {position:.1} 秒解码失败，已保留分片"
+        );
+        if seconds <= 2.0 {
+            break;
+        }
     }
     Ok(())
 }

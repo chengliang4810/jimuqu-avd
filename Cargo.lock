@@ -65,6 +65,7 @@ dependencies = [
  "chrono",
  "regex",
  "reqwest",
+ "ring",
  "rpassword",
  "rusqlite",
  "scraper",

@@ -90,8 +90,14 @@ nav button[aria-current="true"] {
   font-weight: 600;
 }
 aside small {
-  margin: auto 0 0 16px;
+  margin: 0 0 0 16px;
   padding-top: 24px;
+}
+aside .sign-out {
+  margin-top: auto;
+  justify-content: flex-start;
+  color: var(--color-muted-foreground);
+  padding-inline: 16px;
 }
 main {
   width: 100%;
@@ -379,6 +385,18 @@ article {
 .login button {
   width: 100%;
 }
+.login .remember-login {
+  flex-direction: row;
+  align-items: center;
+  font-size: 14px;
+  margin: -6px 0 22px;
+  cursor: pointer;
+}
+.remember-login input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--color-primary);
+}
 article {
   margin: 12px 0;
   padding: 18px;
@@ -475,6 +493,8 @@ output {
   }
   aside {
     position: static;
+    display: grid;
+    grid-template-columns: 1fr auto;
     height: auto;
     padding: 16px clamp(14px, 4vw, 36px) 12px;
     border: 0;
@@ -483,10 +503,16 @@ output {
   aside small {
     display: none;
   }
+  aside .sign-out {
+    grid-area: 1 / 2;
+    margin: 0 0 14px;
+    padding-inline: 10px;
+  }
   strong {
     margin: 0 0 14px;
   }
   nav {
+    grid-column: 1 / -1;
     display: grid;
     grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 4px;

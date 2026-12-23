@@ -2,6 +2,10 @@ import React, { useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, RefreshCw, X } from "lucide-react";
 import { Button } from "./button";
 
+export function quality(resolution) {
+  return resolution === "2160p" ? "4K" : resolution;
+}
+
 export function fileSize(bytes) {
   return bytes >= 2 ** 30
     ? (bytes / 2 ** 30).toFixed(2) + " GiB"
@@ -162,7 +166,11 @@ export function Movie({ current, versions, play, filter, updating, reload }) {
           >
             <span>{job.meta.label}</span>
             <span>
-              {[job.site, job.meta.resolution, fileSize(job.meta.bytes)]
+              {[
+                job.site,
+                quality(job.meta.resolution),
+                fileSize(job.meta.bytes),
+              ]
                 .filter(Boolean)
                 .join(" · ")}
             </span>

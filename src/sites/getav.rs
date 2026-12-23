@@ -62,7 +62,7 @@ fn read_metadata(item: &Value, base: &Url, m: &mut Movie) {
     }
 }
 
-fn source(item: &Value, ai: bool) -> Option<String> {
+fn source(item: &Value, ai: bool) -> Option<(String, u16)> {
     item["videoSources"]
         .as_array()?
         .iter()
@@ -76,12 +76,13 @@ fn source(item: &Value, ai: bool) -> Option<String> {
             if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
                 return None;
             }
-            let quality = match quality {
-                "1080p" => 5,
-                "720p" => 4,
-                "4k" | "2160p" => 3,
-                "480p" => 2,
-                "360p" | "240p" => 1,
+            let quality = match quality.to_ascii_lowercase().as_str() {
+                "4k" | "2160p" => 2160,
+                "1080p" => 1080,
+                "720p" => 720,
+                "480p" => 480,
+                "360p" => 360,
+                "240p" => 240,
                 _ => return None,
             };
             Some((
@@ -90,7 +91,7 @@ fn source(item: &Value, ai: bool) -> Option<String> {
             ))
         })
         .max_by_key(|(rank, _)| *rank)
-        .map(|(_, url)| url.into())
+        .map(|((height, _), url)| (url.into(), height))
 }
 
 pub(super) fn details(page: &Page, code: &str, m: &mut Movie) -> Option<Value> {
@@ -131,11 +132,42 @@ pub(super) fn load(page: &Page, code: &str, hint: &str, m: &mut Movie) -> Result
         ensure!(!ai, "GetAV 未找到与番号匹配的 AI 去码片源");
         return Ok(None);
     };
-    let stream = source(&item, ai).ok_or_else(|| {
+    let (stream, height) = source(&item, ai).ok_or_else(|| {
         anyhow::anyhow!(
             "GetAV 未提供{}正片来源",
             if ai { "AI 去码版" } else { "原版" }
         )
     })?;
+    m.version.resolution = format!("{height}p");
     Ok(Some(stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefer_4k_in_requested_edition_then_highest_available() {
+        for spelling in ["uc_4K", "uc_2160p", "uc-ltx_4k"] {
+            let mut item = json!({"videoSources":[
+                {"type":"uc_720p","url":"https://media.example/sd","priority":99},
+                {"type":"uc_1080p","url":"https://media.example/hd","priority":8},
+                {"type":"raw_4k","url":"https://media.example/raw","priority":100},
+                {"type":spelling,"url":"https://media.example/4k","priority":1}
+            ]});
+            assert_eq!(
+                source(&item, true),
+                Some(("https://media.example/4k".into(), 2160))
+            );
+            assert_eq!(
+                source(&item, false),
+                Some(("https://media.example/raw".into(), 2160))
+            );
+            item["videoSources"].as_array_mut().unwrap().pop();
+            assert_eq!(
+                source(&item, true),
+                Some(("https://media.example/hd".into(), 1080))
+            );
+        }
+    }
 }
