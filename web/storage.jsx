@@ -153,7 +153,8 @@ export function Storage({ post, value, saved, change, busy }) {
         </p>
       )}
       <p>
-        视频、同名 NFO 和图片保存在一起。
+        影片校验通过后，视频、同名 NFO 和图片会一起存入此目录。
+        {folders?.fnos && "下载分片保存在 AVD 私有目录，不参与影视扫描。"}
         {folders?.fnos && "更改目录仅影响尚未开始下载的任务。"}
       </p>
       {value !== saved && (

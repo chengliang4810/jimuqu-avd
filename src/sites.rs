@@ -538,8 +538,8 @@ pub async fn download(
     m.version.directory.clone_from(&c.directory);
     let target = storage::movie(c.directory.as_deref(), id)?;
     ensure!(!fs::exists(&target)?, "存储位置已有同名目录，请检查后重试");
-    let dir = format!("{}/{id}", storage::temporary(c.directory.as_deref())?);
-    ensure!(!std::path::Path::new(&dir).is_symlink(), "临时目录无效");
+    let work = storage::workspace()?;
+    let dir = work.path().to_string_lossy().into_owned();
     fs::create_dir_all(format!("{dir}/actors"))?;
     let fanart = format!("{dir}/fanart.jpg");
     let mut found = false;
@@ -581,8 +581,10 @@ pub async fn download(
         if (public_stream.is_some() || Url::parse(stream)?.path().ends_with(".m3u8"))
             && let Some(vod) = hls::Vod::load(client, stream, url).await?
         {
+            // 工作目录随任务结束清理，分片目录按版本固定，暂停或失败后可以续传。
+            let cache = format!("{}/{id}", storage::TEMP);
             return Ok::<_, anyhow::Error>(Some(
-                vod.cache(client, url, &dir, c.retries, progress).await?,
+                vod.cache(client, url, &cache, c.retries, progress).await?,
             ));
         }
         Ok(None)
@@ -597,8 +599,7 @@ pub async fn download(
     media::verify(&video, &mut m, cached.as_ref(), url, proxy, c.timeout).await?;
     let id = m.version.file.as_str();
     fs::write(format!("{dir}/{id}.nfo"), nfo(&m, id, site, &dir))?;
-    ensure!(!fs::exists(&target)?, "存储位置已有同名目录，请检查后重试");
-    fs::rename(&dir, target)?;
+    storage::publish(work, &target, id, m.bytes).await?;
     if let Some(data) = cached {
         let _ = data.finish();
     }
@@ -878,10 +879,82 @@ mod tests {
         let version: Version = serde_json::from_value(movie)?;
         assert!(version.available());
         let dir = selected.join(&file);
+        assert_eq!(fs::read_dir(&selected)?.count(), 1);
         assert!(!fs::read_to_string(dir.join(format!("{file}.nfo")))?.contains("在線看"));
         assert_eq!(fs::read(dir.join(format!("{file}.mp4")))?, original);
         fs::remove_dir_all(dir)?;
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_hls_keeps_parts_outside_selected_library() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let selected = root.path().join("影片库");
+        fs::create_dir(&selected)?;
+        let id = format!("TEST-{}", Uuid::new_v4());
+        let version = Version::detect(&id, "Jable", "jable", "", &[]);
+        let parts = std::path::Path::new(storage::TEMP).join(format!("{}.parts", version.file));
+        let first = || -> Result<_> {
+            let folder = fs::read_dir(&parts)?.next().unwrap()?.path();
+            Ok(fs::read(folder.join("0.ts"))?)
+        };
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let seen = waiting.clone();
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let release = resume.clone();
+        let server = Router::new()
+            .route(
+                "/index.m3u8",
+                get(|| async {
+                    "#EXTM3U\n#EXTINF:4,\none.ts\n#EXTINF:4,\ntwo.ts\n#EXT-X-ENDLIST\n"
+                }),
+            )
+            .route("/one.ts", get(|| async { vec![0x47; 188] }))
+            .route(
+                "/two.ts",
+                get(move || async move {
+                    seen.notify_one();
+                    release.notified().await;
+                    StatusCode::SERVICE_UNAVAILABLE
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let handle = tokio::spawn(async move { axum::serve(listener, server).await });
+        let config = Config {
+            directory: Some(selected.to_string_lossy().into_owned()),
+            retries: 0,
+            enrich: false,
+            ..Default::default()
+        };
+        let detail = Detail {
+            movie: Movie {
+                version,
+                ..Default::default()
+            },
+            url: origin.clone(),
+            site: "Jable",
+            html: String::new(),
+            public_stream: Ok(Some(format!("{origin}/index.m3u8"))),
+        };
+        let client = Client::builder().no_proxy().build()?;
+        let meter = Progress::default();
+        let job = download(&client, "", &config, detail, &[], &meter);
+        tokio::pin!(job);
+        tokio::select! {
+            _ = waiting.notified() => {},
+            result = &mut job => panic!("分片尚未就绪 {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("等待测试分片超时"),
+        }
+        assert_eq!(first()?, vec![0x47; 188]);
+        assert_eq!(fs::read_dir(&selected)?.count(), 0);
+        resume.notify_one();
+        assert!(job.await.unwrap_err().to_string().contains("HTTP 503"));
+        handle.abort();
+        assert_eq!(first()?, vec![0x47; 188]);
+        assert_eq!(fs::read_dir(&selected)?.count(), 0);
+        fs::remove_dir_all(parts)?;
         Ok(())
     }
 
@@ -956,7 +1029,10 @@ mod tests {
                     next.run(request)
                 }));
         let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+        let selected = root.join("自选 影片目录");
+        fs::create_dir(&selected)?;
         let c = Config {
+            directory: Some(selected.to_string_lossy().into_owned()),
             enrich: false,
             ..Default::default()
         };
@@ -1070,6 +1146,7 @@ mod tests {
             &net.proxy,
             &Config {
                 policy: Policy::All,
+                directory: None,
                 ..c.clone()
             },
             Source {
@@ -1090,7 +1167,8 @@ mod tests {
         let base_code = id.clone();
         let id = other;
         server.abort();
-        let dir = std::path::Path::new("library/videos").join(&id);
+        assert_eq!(fs::read_dir(&selected)?.count(), 1);
+        let dir = selected.join(&id);
         let nfo = fs::read_to_string(dir.join(format!("{id}.nfo")))?;
         assert!(nfo.contains(&format!("<id>{base_code}</id>")));
         assert!(nfo.contains(&format!(">{id}</uniqueid>")));

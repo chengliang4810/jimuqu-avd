@@ -544,7 +544,7 @@ async fn main() -> Result<()> {
     );
     let bind = arg("--bind").unwrap_or("127.0.0.1:9860".into());
     fs::create_dir_all("library/videos")?;
-    fs::create_dir_all("library/temp")?;
+    fs::create_dir_all(storage::TEMP)?;
     let db = Connection::open(DATABASE)?;
     db.execute_batch("create table if not exists settings(id integer primary key,value text);
  create table if not exists jobs(id text primary key,site text,url text,status text,meta text default '{}',error text default '',attempts integer default 0,finished integer default 0);

@@ -51,10 +51,10 @@ start() {
     export HOME="$TRIM_PKGHOME"
     export XDG_CONFIG_HOME="$HOME/.config"
     install -d -m 700 "$XDG_CONFIG_HOME" || fail "无法创建代理配置目录"
-    mkdir -p library "$share/videos" "$share/.partial"
-    chmod 700 library
+    mkdir -p library "$share/videos" "$TRIM_PKGVAR/downloads"
+    chmod 700 library "$TRIM_PKGVAR/downloads"
     ln -sfnT "$share/videos" library/videos
-    ln -sfnT "$share/.partial" library/temp
+    ln -sfnT "$TRIM_PKGVAR/downloads" library/temp
     unset wizard_password
     AVD_WEB="$TRIM_APPDEST/web/dist" AVD_PASSWORD="$(<password)" \
         "$bin" --bind "0.0.0.0:$TRIM_SERVICE_PORT" </dev/null >> "$log" 2>&1 &

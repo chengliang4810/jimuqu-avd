@@ -91,18 +91,17 @@ pub async fn refresh(client: &Client, c: &Config, url: &str, saved: &str) -> Res
     let dir = storage::movie(root, &m.version.file)?
         .to_string_lossy()
         .into_owned();
-    let temp = storage::temporary(root)?;
+    // 资料刷新仅更新图片和 NFO，在成片所在卷内完成文件替换。
+    let temp = tempfile::tempdir_in(&dir)?;
     portraits(client, c, &m, &dir).await;
     if !samples.is_empty() {
-        let staging = format!("{temp}/refresh-{}", Uuid::new_v4());
+        let staging = temp.path().to_string_lossy();
         let images = stills::save(client, &referer, samples, &staging).await;
-        let result = merge_stills(&mut m.stills, images, &staging, &dir);
-        let _ = fs::remove_dir_all(staging);
-        result?;
+        merge_stills(&mut m.stills, images, &staging, &dir)?;
     }
     let file = &m.version.file;
     let path = format!("{dir}/{file}.nfo");
-    let tmp = format!("{temp}/{}.nfo", Uuid::new_v4());
+    let tmp = temp.path().join("metadata.tmp");
     fs::write(&tmp, nfo(&m, file, site, &dir))?;
     fs::rename(tmp, path)?;
     Ok(serde_json::to_value(m)?)

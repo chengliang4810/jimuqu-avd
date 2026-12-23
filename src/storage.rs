@@ -1,7 +1,11 @@
 use super::*;
 use anyhow::Context;
+use std::io::ErrorKind;
 use std::path::{Path as FsPath, PathBuf};
+use tempfile::TempDir;
 use tower_http::services::ServeFile;
+
+pub const TEMP: &str = "library/temp";
 
 pub fn videos(directory: Option<&str>) -> PathBuf {
     PathBuf::from(directory.unwrap_or("library/videos"))
@@ -79,23 +83,60 @@ pub async fn check(directory: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn temporary(directory: Option<&str>) -> Result<String> {
-    let Some(directory) = directory else {
-        return Ok("library/temp".into());
-    };
-    let root = FsPath::new(directory);
-    ensure!(
-        root.is_absolute() && root.is_dir() && !root.is_symlink(),
-        "影片存储目录不可用"
-    );
-    let temp = root.join(".avd-partial");
-    if let Err(error) = fs::create_dir(&temp)
-        && error.kind() != std::io::ErrorKind::AlreadyExists
-    {
-        return Err(error).context("无法创建下载临时目录，请检查飞牛读写权限");
+pub fn workspace() -> Result<TempDir> {
+    fs::create_dir_all(TEMP)?;
+    tempfile::tempdir_in(TEMP).context("无法创建下载缓存，请检查应用存储空间及权限")
+}
+
+pub async fn publish(source: TempDir, target: &FsPath, file: &str, bytes: u64) -> Result<()> {
+    ensure!(!target.try_exists()?, "存储位置已有同名目录，请检查后重试");
+    match fs::rename(source.path(), target) {
+        Ok(()) => {
+            let _ = source.keep();
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::CrossesDevices => {
+            copy_movie(source.path(), target, file, bytes).await
+        }
+        Err(e) => Err(e).context("无法将影片移入存储目录"),
     }
-    ensure!(temp.is_dir() && !temp.is_symlink(), "下载临时目录不可用");
-    Ok(temp.to_string_lossy().into_owned())
+}
+
+// 自选目录可能与应用数据跨卷。只复制已校验的成片，复制期间不暴露可扫描的视频扩展名。
+async fn copy_movie(source: &FsPath, target: &FsPath, file: &str, bytes: u64) -> Result<()> {
+    let parent = target.parent().context("影片存储目录无效")?;
+    let stage = tempfile::Builder::new()
+        .prefix(".avd-")
+        .tempdir_in(parent)?;
+    let video = format!("{file}.mp4");
+    let pending = stage.path().join("video.tmp");
+    let copied = tokio::fs::copy(source.join(&video), &pending)
+        .await
+        .context("跨盘复制成片失败，请检查目标目录的空间和权限")?;
+    ensure!(bytes > 0 && copied == bytes, "跨盘复制的文件大小与成片不符");
+
+    for folder in ["", "actors", "stills"] {
+        let src = source.join(folder);
+        if !src.is_dir() || src.is_symlink() {
+            continue;
+        }
+        let dst = stage.path().join(folder);
+        fs::create_dir_all(&dst)?;
+        for entry in assets(&src, file, folder)? {
+            if entry.file_name() != video.as_str() {
+                fs::copy(entry.path(), dst.join(entry.file_name()))?;
+            }
+        }
+    }
+    ensure!(
+        stage.path().join(format!("{file}.nfo")).is_file(),
+        "未复制影片 NFO"
+    );
+    ensure!(!target.try_exists()?, "存储位置已有同名目录，请检查后重试");
+    fs::rename(pending, stage.path().join(video))?;
+    fs::rename(stage.path(), target)?;
+    let _ = stage.keep();
+    Ok(())
 }
 
 pub fn movie(directory: Option<&str>, file: &str) -> Result<PathBuf> {
@@ -136,6 +177,24 @@ fn asset_name(file: &str, asset: &str) -> bool {
         && matches!(ext, "jpg" | "png" | "webp")
 }
 
+fn assets(dir: &FsPath, file: &str, folder: &str) -> Result<Vec<fs::DirEntry>> {
+    let mut files = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        let asset = if folder.is_empty() {
+            name.to_string()
+        } else {
+            format!("{folder}/{name}")
+        };
+        if item.file_type()?.is_file() && asset_name(file, &asset) {
+            files.push(item);
+        }
+    }
+    Ok(files)
+}
+
 pub fn remove(version: &Version) -> Result<()> {
     let file = &version.file;
     let path = movie(version.directory.as_deref(), file)?;
@@ -152,18 +211,8 @@ pub fn remove(version: &Version) -> Result<()> {
         if !dir.is_dir() || dir.is_symlink() {
             continue;
         }
-        for item in fs::read_dir(&dir)? {
-            let item = item?;
-            let name = item.file_name();
-            let name = name.to_string_lossy();
-            let asset = if folder.is_empty() {
-                name.to_string()
-            } else {
-                format!("{folder}/{name}")
-            };
-            if item.file_type()?.is_file() && asset_name(file, &asset) {
-                fs::remove_file(item.path())?;
-            }
+        for item in assets(&dir, file, folder)? {
+            fs::remove_file(item.path())?;
         }
         if fs::read_dir(&dir)?.next().is_none() {
             fs::remove_dir(dir)?;
@@ -201,5 +250,52 @@ pub async fn media(
     match ServeFile::new(path).try_call(req).await {
         Ok(res) => res.into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cross_volume_copy_publishes_only_complete_movie_assets() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let library = tempfile::tempdir()?;
+        let target = library.path().join("TEST-1");
+        let src = source.path();
+        let copy = |size| copy_movie(src, &target, "TEST-1", size);
+        fs::write(src.join("TEST-1.mp4"), b"film")?;
+        fs::write(src.join("0.ts"), b"segment")?;
+        fs::write(src.join("failed.tmp"), b"incomplete")?;
+        assert!(copy(4).await.is_err()); // NFO 不完整
+        assert_eq!(fs::read_dir(library.path())?.count(), 0);
+        let files = [
+            "TEST-1.nfo",
+            "poster.jpg",
+            "fanart.jpg",
+            "actors/0.jpg",
+            "stills/01.webp",
+        ];
+        for name in files {
+            let file = src.join(name);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, name)?;
+        }
+        assert!(copy(9).await.is_err()); // 视频长度不符
+        assert_eq!(fs::read_dir(library.path())?.count(), 0);
+        copy(4).await?;
+        assert_eq!(fs::read_dir(library.path())?.count(), 1);
+        assert_eq!(fs::read(target.join("TEST-1.mp4"))?, b"film");
+        for name in files {
+            assert_eq!(fs::read_to_string(target.join(name))?, name);
+        }
+        assert!(!target.join("0.ts").exists());
+        assert!(!target.join("failed.tmp").exists());
+        assert!(!target.join("video.tmp").exists());
+        fs::write(src.join("TEST-1.mp4"), b"next")?;
+        assert!(copy(4).await.is_err());
+        assert_eq!(fs::read(target.join("TEST-1.mp4"))?, b"film");
+        assert_eq!(fs::read_dir(library.path())?.count(), 1);
+        Ok(())
     }
 }
