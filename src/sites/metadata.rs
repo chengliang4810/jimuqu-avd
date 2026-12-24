@@ -24,6 +24,7 @@ pub(super) async fn portraits(client: &Client, c: &Config, m: &Movie, dir: &str)
         return;
     }
     for (i, (url, referer)) in m.portraits.iter().enumerate() {
+        let i = m.actor_slots[i];
         let path = format!("{dir}/actors/{i}.jpg");
         if !url.is_empty() && !std::path::Path::new(&path).is_file() {
             let _ = image(client, url, &path, referer).await;
@@ -48,15 +49,21 @@ pub async fn refresh(client: &Client, c: &Config, url: &str, saved: &str) -> Res
         site == source && version::standard(&actual) == old.version.code,
         "详情页与影片番号不匹配"
     );
+    let root = old.version.directory.as_deref();
+    if let Some(directory) = root {
+        storage::check(directory).await?;
+    }
+    let dir = storage::movie(root, &old.version.file)?
+        .to_string_lossy()
+        .into_owned();
     let mut m = Movie {
         version: old.version,
         bytes: old.bytes,
         duration: old.duration,
-        portraits: vec![Default::default(); old.actors.len()],
-        actors: old.actors,
         stills: old.stills,
         ..Default::default()
     };
+    m.restore_actors(old.actors, old.actor_slots, &dir);
     parse(&detail.html, detail.url.as_str(), &mut m);
     if site == "GetAV" {
         let code = m.version.code.clone();
@@ -84,13 +91,6 @@ pub async fn refresh(client: &Client, c: &Config, url: &str, saved: &str) -> Res
     for genre in old.genres {
         m.add_genre(&genre)
     }
-    let root = m.version.directory.as_deref();
-    if let Some(directory) = root {
-        storage::check(directory).await?;
-    }
-    let dir = storage::movie(root, &m.version.file)?
-        .to_string_lossy()
-        .into_owned();
     // 资料刷新仅更新图片和 NFO，在成片所在卷内完成文件替换。
     let temp = tempfile::tempdir_in(&dir)?;
     portraits(client, c, &m, &dir).await;
@@ -102,7 +102,7 @@ pub async fn refresh(client: &Client, c: &Config, url: &str, saved: &str) -> Res
     let file = &m.version.file;
     let path = format!("{dir}/{file}.nfo");
     let tmp = temp.path().join("metadata.tmp");
-    fs::write(&tmp, nfo(&m, file, site, &dir))?;
+    fs::write(&tmp, nfo(&m, &dir, std::path::Path::new(&dir)))?;
     fs::rename(tmp, path)?;
     Ok(serde_json::to_value(m)?)
 }

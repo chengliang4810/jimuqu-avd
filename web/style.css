@@ -204,6 +204,90 @@ form.panel {
 .settings-columns > section > :last-child {
   margin-bottom: 0;
 }
+.site-settings {
+  min-width: 0;
+}
+.site-heading,
+.site-choice,
+.site-subtitles,
+.site-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.site-heading {
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+.site-heading h2,
+.site-heading label,
+.site-selects label,
+.site-toggles label {
+  margin: 0;
+}
+.site-heading label {
+  font-weight: inherit;
+  cursor: pointer;
+}
+.site-choice button {
+  flex: 1;
+  min-width: 0;
+}
+.site-selects,
+.site-toggles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 24px;
+  margin-block: 22px;
+}
+.site-selects {
+  grid-template-columns: 1fr 1fr 1.25fr;
+  gap: 12px;
+}
+.site-selects select {
+  font-size: 14px;
+  padding: 8px;
+  width: 100%;
+}
+.site-toggles label {
+  gap: 6px;
+  min-height: 32px;
+}
+.site-subtitles,
+.site-progress {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px 20px;
+}
+.site-subtitles {
+  margin-bottom: 16px;
+}
+.site-settings p {
+  margin-bottom: 16px;
+}
+.site-schedule {
+  margin-top: 24px;
+  border-top: 1px solid var(--color-border);
+  padding-top: 22px;
+}
+.site-progress {
+  font-variant-numeric: tabular-nums;
+  color: var(--color-foreground);
+  justify-content: flex-start;
+}
+@container (max-width: 439px) or ((min-width: 740px) and (max-width: 919px)) {
+  .site-selects {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .site-selects label:last-child {
+    grid-column: 1 / -1;
+  }
+}
+@container (max-width: 280px) {
+  .site-toggles {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 @container (min-width: 740px) {
   .settings-columns {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -468,11 +552,78 @@ dialog:has(form) {
 dialog::backdrop {
   background: #00000080;
 }
-video {
+.watch-page {
+  max-width: 1280px;
+  padding-top: clamp(14px, 2vw, 26px);
+  overflow-wrap: anywhere;
+}
+html:has(.watch-page) {
+  scrollbar-gutter: stable;
+}
+.player-frame {
+  position: relative;
   width: 100%;
-  max-height: 58vh;
-  background: black;
-  border-radius: 10px;
+  aspect-ratio: 16 / 9;
+  max-height: 72svh;
+  overflow: hidden;
+  background: #000;
+  border-radius: var(--radius-xl);
+  color: white;
+}
+.player-frame video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.player-frame:fullscreen,
+.player-frame[data-expanded="true"] {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  width: 100%;
+  height: 100dvh;
+  max-height: none;
+  aspect-ratio: auto;
+  border-radius: 0;
+}
+html:has(.player-frame[data-expanded="true"]) {
+  overflow: hidden;
+  scrollbar-gutter: auto;
+}
+.player-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  text-align: center;
+  font-size: 14px;
+  background: #0007;
+  pointer-events: none;
+}
+.player-status button {
+  pointer-events: auto;
+}
+.player-fullscreen {
+  position: absolute;
+  right: 12px;
+  top: 12px;
+  color: white;
+  background: #0009;
+}
+.player-fullscreen:hover {
+  background: #000d;
+  color: white;
+}
+@media (hover: hover) {
+  .player-frame:not(:hover):not(:focus-within) .player-fullscreen {
+    opacity: 0.72;
+  }
 }
 output {
   position: fixed;
@@ -582,6 +733,10 @@ output {
 .site-link:hover {
   color: var(--color-muted-foreground);
 }
+.check-heading {
+  margin: 18px 0 6px;
+  font-weight: 600;
+}
 .connection-check {
   display: grid;
   grid-template-columns: 7.5rem 1fr auto;
@@ -620,6 +775,7 @@ output {
 }
 .versions {
   display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
   gap: 8px;
   margin: 16px 0;
 }
@@ -688,15 +844,41 @@ output {
   padding: 6px 0;
 }
 .movie-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin: 0 6px 14px 0;
+  display: grid;
+  grid-template-columns: 1fr minmax(0, auto) 1fr;
+  margin-bottom: 16px;
   min-height: 36px;
-  gap: 4px;
+  gap: 12px;
 }
-.movie-bar h2 {
+.movie-bar h1 {
   margin: 0;
+  font-size: 19px;
+  letter-spacing: 0;
+  line-height: 1.2;
+  text-align: center;
+}
+.movie-bar button:first-child {
+  justify-self: start;
+}
+.movie-bar button:last-child {
+  justify-self: end;
+}
+@media (max-width: 560px) {
+  .movie-bar {
+    grid-template-columns: auto 1fr;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .movie-bar h1 {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    text-align: left;
+    font-size: 17px;
+  }
+  .player-fullscreen {
+    right: 6px;
+    top: 6px;
+  }
 }
 .movie-info h2 {
   text-wrap: pretty;

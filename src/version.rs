@@ -76,8 +76,10 @@ impl Version {
             .replace('體', "体")
             .replace('簡', "简");
         let has = |keys: &[&str]| keys.iter().any(|key| text.contains(key));
-        let (kind, name) = if site == "Jable" {
+        let (kind, name) = if site == "Jable" || hint == "censored" {
             ("M", "有码")
+        } else if hint == "uncensored" {
+            ("U", "无码")
         } else if hint == "getav"
             || suffix.starts_with("AI")
             || has(&[

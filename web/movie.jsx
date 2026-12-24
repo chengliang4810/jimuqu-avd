@@ -1,5 +1,13 @@
-import React, { useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, RefreshCw, X } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  LoaderCircle,
+  Maximize,
+  Minimize,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import { Button } from "./button";
 
 export function quality(resolution) {
@@ -123,9 +131,109 @@ function Gallery({ items, base, player }) {
   );
 }
 
-export function Movie({ current, versions, play, filter, updating, reload }) {
+export function PlayerStatus({ error, retry }) {
+  if (error)
+    return (
+      <div className="player-status" role="alert">
+        <span>{error}</span>
+        <Button variant="secondary" size="sm" onClick={retry}>
+          <RefreshCw />
+          重试
+        </Button>
+      </div>
+    );
+  return (
+    <div className="player-status" role="status">
+      <LoaderCircle className="animate-spin" size={28} />
+      正在加载视频…
+    </div>
+  );
+}
+
+function Player({ player, src, title }) {
+  const frame = useRef(null);
+  const [status, setStatus] = useState("loading");
+  const [fullscreen, setFullscreen] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const large = fullscreen || expanded;
+  useEffect(() => {
+    const sync = () =>
+      setFullscreen(document.fullscreenElement === frame.current);
+    const escape = (e) => {
+      if (e.key === "Escape") setExpanded(false);
+    };
+    document.addEventListener("fullscreenchange", sync);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("fullscreenchange", sync);
+      document.removeEventListener("keydown", escape);
+    };
+  }, []);
+
+  async function toggleFullscreen() {
+    if (expanded) return setExpanded(false);
+    if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+      return;
+    }
+    try {
+      if (document.fullscreenEnabled && frame.current.requestFullscreen) {
+        await frame.current.requestFullscreen();
+        return;
+      }
+      if (player.current.webkitEnterFullscreen) {
+        player.current.webkitEnterFullscreen();
+        return;
+      }
+    } catch {
+      // 有些内嵌页面限制了系统全屏，仍可铺满应用窗口。
+    }
+    setExpanded(true);
+  }
+
+  return (
+    <div className="player-frame" ref={frame} data-expanded={expanded}>
+      <video
+        ref={player}
+        controls
+        autoPlay
+        playsInline
+        aria-label={title}
+        aria-busy={status === "loading"}
+        src={src}
+        onLoadStart={() => setStatus("loading")}
+        onWaiting={() => setStatus("loading")}
+        onPlaying={() => setStatus("ready")}
+        onCanPlay={() => setStatus("ready")}
+        onError={() => setStatus("error")}
+      />
+      {status !== "ready" && (
+        <PlayerStatus
+          error={
+            status === "error" &&
+            "视频无法播放，请检查文件或浏览器支持的视频格式。"
+          }
+          retry={() => {
+            setStatus("loading");
+            player.current.load();
+          }}
+        />
+      )}
+      <Button
+        className="player-fullscreen"
+        size="sm"
+        variant="ghost"
+        onClick={toggleFullscreen}
+      >
+        {large ? <Minimize /> : <Maximize />}
+        {large ? "退出全屏" : "全屏"}
+      </Button>
+    </div>
+  );
+}
+
+export function Movie({ current, versions, play, filter }) {
   const player = useRef(null);
-  const [error, setError] = useState(false);
   const { meta } = current;
   const base = "/media/" + encodeURIComponent(meta.file) + "/";
   const facts = [
@@ -138,24 +246,11 @@ export function Movie({ current, versions, play, filter, updating, reload }) {
   ].filter(([, value]) => value);
   return (
     <>
-      <div className="movie-bar">
-        <h2>{meta.code}</h2>
-        <Button variant="ghost" size="sm" onClick={reload} disabled={updating}>
-          <RefreshCw className={updating ? "animate-spin" : ""} />
-          {updating ? "刷新中" : "刷新资料"}
-        </Button>
-      </div>
-      <video
-        ref={player}
-        controls
-        autoPlay
-        playsInline
+      <Player
+        player={player}
+        title={meta.title || meta.code}
         src={base + encodeURIComponent(meta.file) + ".mp4"}
-        onError={() => setError(true)}
       />
-      {error && (
-        <em role="alert">视频无法播放，请检查文件或浏览器支持的视频格式。</em>
-      )}
       <div className="versions" aria-label="可用版本">
         {versions.map((job) => (
           <Button

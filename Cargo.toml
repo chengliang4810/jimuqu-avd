@@ -6,7 +6,8 @@ edition="2024"
 chrono={version="0.4",default-features=false,features=["clock"]}
 axum="0.8"
 tokio={version="1",features=["full"]}
-reqwest={version="0.12",features=["json","native-tls-alpn","gzip"]}
+# Windows 和飞牛共用 Rustls 与同一组根证书，保留 HTTP/2、字符集及代理支持。
+reqwest={version="0.12",default-features=false,features=["json","charset","http2","system-proxy","rustls-tls-webpki-roots","gzip"]}
 scraper="0.24"
 rusqlite={version="0.37",features=["bundled"]}
 serde={version="1",features=["derive"]}

@@ -21,9 +21,11 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "./button";
-import { fileSize, Movie, quality } from "./movie";
+import { fileSize, quality } from "./movie";
+import { useWatch, WatchPage } from "./watch";
 import { ListSearch, Pagination, useList } from "./list";
 import { Storage } from "./storage";
+import { SiteSettings, subscriptionsChanged } from "./subscriptions";
 import "./style.css";
 const tabs = [
   "媒体库",
@@ -49,6 +51,39 @@ const modes = {
   external: "外部代理",
   internal: "内置代理",
 };
+function networkName(c) {
+  return c.mode === "internal"
+    ? "内置代理 · " + (c.node || "自动测速选择")
+    : modes[c.mode];
+}
+// 只提交当前设置页，其他页面中尚未确认的选择保留在表单里。
+function settingsFor(tab, draft, saved) {
+  const keys = {
+    2: ["getav", "getav_filters", "jable", "minutes", "paging"],
+    3: [
+      "mode",
+      ...(draft.mode === "internal"
+        ? ["subscription", "node"]
+        : draft.mode === "external"
+          ? ["proxy"]
+          : []),
+    ],
+    4: [
+      "directory",
+      "parallel",
+      "retries",
+      "timeout",
+      "retain",
+      "policy",
+      "order",
+      "avatars",
+      "enrich",
+    ],
+  };
+  const value = { ...saved };
+  for (const key of keys[tab]) value[key] = draft[key];
+  return value;
+}
 const status = {
   running: "下载中",
   queued: "等待中",
@@ -215,19 +250,21 @@ async function post(op, value) {
 function App() {
   const [state, update] = useState(),
     [c, set] = useState(),
-    [tab, go] = useState(0),
+    [tab, go] = useState(() => (history.state?.avdFrom === 1 ? 1 : 0)),
     [notice, msg] = useState(""),
     [checks, showChecks] = useState([]),
     [preview, setPreview] = useState(null),
     [networkError, setNetworkError] = useState(""),
-    [video, play] = useState(),
     [adding, add] = useState(false),
     [pending, setPending] = useState(null);
   const busy = pending !== null;
-  const library = useList("library", tab === 0 ? state?.revision : null, 24);
-  const tasks = useList("tasks", tab === 1 ? state?.revision : null, 24);
+  const watch = useWatch(tab);
+  const revision = watch.code ? null : state?.revision;
+  const library = useList("library", tab === 0 ? revision : null, 24);
+  const tasks = useList("tasks", tab === 1 ? revision : null, 24);
   const list = [library, tasks][tab];
   const tracking =
+    !watch.code &&
     tab === 1 &&
     (Object.keys(state?.progress ?? {}).length > 0 ||
       tasks.data?.items.some((j) => j.status === "queued"));
@@ -236,7 +273,6 @@ function App() {
     if (res.status === 401) {
       update(null);
       set(null);
-      play(null);
       add(false);
       showChecks([]);
       setPreview(null);
@@ -259,6 +295,9 @@ function App() {
       return () => clearTimeout(id);
     }
   }, [notice]);
+  useEffect(() => {
+    showChecks([]);
+  }, [c?.mode, c?.proxy, c?.timeout, c?.node, c?.subscription, preview?.id]);
   async function send(op, value = null) {
     setPending(op);
     if (["test", "save", "subscription"].includes(op)) {
@@ -267,7 +306,16 @@ function App() {
       setNetworkError("");
     }
     try {
-      if (op === "subscription" || (op === "save" && c.mode === "internal")) {
+      if (op === "test") {
+        value = { mode: c.mode, timeout: state.config.timeout };
+        if (c.mode === "external") value.proxy = c.proxy;
+        if (c.mode === "internal") value.node = c.node;
+      }
+      if (
+        op === "subscription" ||
+        ((op === "test" || (op === "save" && tab === 3)) &&
+          c.mode === "internal")
+      ) {
         let loaded = preview;
         if (
           op === "subscription" ||
@@ -283,14 +331,11 @@ function App() {
           }
         }
         if (op === "subscription") return;
-        if (loaded)
-          value = { ...value, preview: loaded.id, subscription: masked };
-        setPending("save");
-      }
-      if (op === "movie") {
-        const versions = await (await post("movie", value.code)).json();
-        play({ id: value.id, versions });
-        return;
+        if (loaded) {
+          value = { ...value, preview: loaded.id };
+          if (op === "save") value.subscription = masked;
+        }
+        setPending(op);
       }
       const r = await post(op, value);
       if (op === "login") msg("");
@@ -298,16 +343,18 @@ function App() {
         window.location.reload();
         return;
       }
-      if (op === "refresh") {
-        const versions = await (await post("movie", current.meta.code)).json();
-        play((previous) => previous && { ...previous, versions });
-        msg("影片资料和 NFO 已更新");
-      }
       if (op === "test") showChecks(await r.json());
       if (op === "save") {
         msg("设置已保存");
-        if (c.subscription) set({ ...c, subscription: masked });
-        setPreview(null);
+        if (tab === 3) {
+          set((old) => ({
+            ...old,
+            proxy: value.proxy,
+            node: value.node,
+            subscription: value.subscription ? masked : "",
+          }));
+          setPreview(null);
+        }
       }
       if (op === "scan") msg("已安排扫描，请在运行日志查看结果");
       if (op === "add") {
@@ -317,7 +364,11 @@ function App() {
       }
       await refresh();
     } catch (e) {
-      if (op === "subscription" || (op === "save" && tab === 3))
+      if (
+        op === "test" ||
+        op === "subscription" ||
+        (op === "save" && tab === 3)
+      )
         setNetworkError(e.message);
       else msg(e.message);
     } finally {
@@ -366,23 +417,42 @@ function App() {
         {toast}
       </section>
     );
+  if (watch.code)
+    return (
+      <>
+        <WatchPage
+          key={watch.code}
+          watch={watch}
+          fromTasks={tab === 1}
+          post={post}
+          notify={msg}
+          filter={(tag) => {
+            library.search(tag);
+            go(0);
+          }}
+        />
+        {toast}
+      </>
+    );
   const saved = state.config;
+  const sitesChanged = subscriptionsChanged(c, saved);
+  const scanDisabled =
+    state.scanning || sitesChanged || !(saved.jable || saved.getav);
   const nodes =
     preview?.nodes ??
     (c.subscription === saved.subscription ? state.nodes : []);
   const networkChanged =
     c.mode !== saved.mode ||
-    c.timeout !== saved.timeout ||
     (c.mode === "external" && c.proxy !== saved.proxy) ||
     (c.mode === "internal" &&
       (preview !== null ||
         c.subscription !== saved.subscription ||
         c.node !== saved.node));
-  const visibleChecks = networkChanged ? [] : checks;
+  const testDisabled =
+    (c.mode === "external" && !c.proxy.trim()) ||
+    (c.mode === "internal" && !c.subscription.trim());
   const jobs = tasks.data?.items;
   const movies = library.data?.items;
-  const current =
-    video?.versions.find((j) => j.id === video.id) ?? video?.versions[0];
   const labels = {
     "U-C": "无码流出 · 中文字幕",
     "M-C": "有码 · 中文字幕",
@@ -414,7 +484,14 @@ function App() {
             onCheckedChange={(value) => set({ ...c, [k]: value })}
           />
         ) : (
-          <Input {...props} type={type} min={min} max={max} required />
+          <Input
+            {...props}
+            type={type}
+            min={min}
+            max={max}
+            disabled={busy}
+            required
+          />
         )}
       </label>
     );
@@ -484,7 +561,7 @@ function App() {
             {movies.length ? (
               <div className="gridbox" style={{ "--count": movies.length }}>
                 {movies.map((j) => (
-                  <button key={j.id} onClick={() => send("movie", j)}>
+                  <button key={j.id} onClick={() => watch.open(j)}>
                     <div className="art">
                       <Film />
                       <img
@@ -551,7 +628,7 @@ function App() {
                     )}
                   </div>
                   {j.status === "done" ? (
-                    <Button onClick={() => send("movie", j)}>播放</Button>
+                    <Button onClick={() => watch.open(j)}>播放</Button>
                   ) : (
                     <>
                       <Button
@@ -594,12 +671,14 @@ function App() {
             onSubmit={(e) => {
               e.preventDefault();
               if (
+                tab === 4 &&
                 c.retain &&
                 c.retain !== state.config.retain &&
                 !confirm("保存后将立即删除超出保留数量的旧影片，继续吗？")
               )
                 return;
               if (
+                tab === 4 &&
                 !["all", "preferred"].includes(c.policy) &&
                 (c.policy !== state.config.policy ||
                   c.order.join() !== state.config.order.join()) &&
@@ -608,22 +687,17 @@ function App() {
                 )
               )
                 return;
-              send("save", c);
+              send("save", settingsFor(tab, c, saved));
             }}
           >
             {tab === 2 && (
-              <div className="settings-columns">
-                <section>
-                  <h2>订阅分类</h2>
-                  {field("jable", "Jable · 有码 · 中文字幕", "checkbox")}
-                  {field("getav", "GetAV · AI 去码 · 每日热门", "checkbox")}
-                </section>
-                <section>
-                  <h2>自动扫描</h2>
-                  <p>定期扫描已开启的分类，按下载设置中的版本策略选择影片。</p>
-                  {field("minutes", "扫描间隔（分钟）", "number", 1, 1440)}
-                </section>
-              </div>
+              <SiteSettings
+                config={c}
+                set={set}
+                next={state.next_pages}
+                changed={sitesChanged}
+                busy={busy}
+              />
             )}
             {tab === 3 && (
               <>
@@ -651,6 +725,7 @@ function App() {
                     <Button
                       type="button"
                       variant="outline"
+                      disabled={busy}
                       onClick={() =>
                         set({ ...c, proxy: "socks5://127.0.0.1:19879" })
                       }
@@ -737,14 +812,20 @@ function App() {
                     ? "正在加载订阅，网络中断时会自动重试一次。"
                     : pending === "save" && c.mode === "internal"
                       ? "正在启动内置代理并保存设置。"
-                      : networkChanged
-                        ? "网络设置尚未保存，请先保存再测试。"
-                        : pending === "test"
-                          ? "正在依次检查 Jable、GetAV 和 HTTPS 连接，每项最多 15 秒。"
-                          : `当前使用${modes[saved.mode]}。测试仅检查网络和两个分类页。`}
+                      : pending === "test"
+                        ? `正在通过${networkName(c)}测试 HTTPS、Jable 和 GetAV，每项最多 15 秒。`
+                        : networkChanged
+                          ? `当前使用${networkName(saved)}。可先测试所选设置，保存后才会切换。`
+                          : `当前使用${networkName(saved)}。测试仅检查网络和两个分类页。`}
                 </p>
                 <div aria-live="polite">
-                  {visibleChecks.map(({ name, page, ok, message, ms }) => (
+                  {checks.length > 0 && (
+                    <h3 className="check-heading">
+                      测试结果 · {networkName(c)}
+                      {networkChanged && "（未保存）"}
+                    </h3>
+                  )}
+                  {checks.map(({ name, page, ok, message, ms }) => (
                     <div key={name} className="connection-check">
                       <span>
                         {page ? <SiteLink href={page}>{name}</SiteLink> : name}
@@ -753,7 +834,7 @@ function App() {
                       <small>{ms} ms</small>
                     </div>
                   ))}
-                  {visibleChecks.length > 0 && (
+                  {checks.length > 0 && (
                     <p>
                       点击站点名称可在新标签页查看原页。浏览器使用自己的网络设置，验证结果不会同步到
                       AVD。
@@ -863,13 +944,25 @@ function App() {
               </Button>
               {tab !== 4 && (
                 <Button
-                  disabled={busy || (tab === 3 && networkChanged)}
+                  disabled={busy || (tab === 2 ? scanDisabled : testDisabled)}
                   type="button"
                   variant="outline"
                   onClick={() => send(tab === 2 ? "scan" : "test")}
                 >
-                  <RefreshCw />
-                  {tab === 2 ? "立即扫描" : "测试连接"}
+                  <RefreshCw
+                    className={
+                      (tab === 2 && state.scanning) || pending === "test"
+                        ? "animate-spin"
+                        : ""
+                    }
+                  />
+                  {tab === 2
+                    ? state.scanning
+                      ? "扫描中"
+                      : "立即扫描"
+                    : pending === "test"
+                      ? "测试中"
+                      : "测试连接"}
                 </Button>
               )}
             </footer>
@@ -894,44 +987,22 @@ function App() {
           </section>
         )}
       </main>
-      {(video || adding) && (
+      {adding && (
         <dialog
           ref={(el) => {
             if (el && !el.open) el.showModal();
           }}
-          onCancel={() => {
-            play(null);
-            add(false);
-          }}
+          onCancel={() => add(false)}
         >
           <Button
             className="float-right"
             variant="ghost"
             aria-label="关闭"
-            onClick={() => {
-              play(null);
-              add(false);
-            }}
+            onClick={() => add(false)}
           >
             <X />
           </Button>
-          {current ? (
-            <Movie
-              key={current.meta.file}
-              current={current}
-              versions={video.versions}
-              play={(j) => play({ ...video, id: j.id })}
-              updating={pending === "refresh"}
-              reload={() => send("refresh", current.id)}
-              filter={(tag) => {
-                library.search(tag);
-                go(0);
-                play(null);
-              }}
-            />
-          ) : (
-            <AddMovie submit={(url) => send("add", url)} busy={busy} />
-          )}
+          <AddMovie submit={(url) => send("add", url)} busy={busy} />
           {notice && <p role="status">{notice}</p>}
         </dialog>
       )}

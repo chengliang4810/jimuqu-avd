@@ -60,12 +60,15 @@ struct Page {
 }
 
 pub struct CatalogLink {
+    pub site: &'static str,
     pub url: String,
     pub title: String,
 }
 pub struct Catalog {
     pub status: String,
     pub links: Vec<CatalogLink>,
+    pub page: u32,
+    pub has_next: bool,
 }
 
 fn site_request(client: &Client, url: &str, page: Option<&str>) -> Result<RequestBuilder> {
@@ -119,9 +122,45 @@ async fn page(client: &Client, url: &str) -> Result<Page> {
     ensure!(code.is_success(), "{status} · 站点请求失败");
     Ok(Page { url, status, html })
 }
+fn page_number(url: &Url) -> Option<u32> {
+    match url.host_str()? {
+        "getav.co" | "getav.net" if url.path().trim_end_matches('/') == "/zh/hot" => url
+            .query_pairs()
+            .find(|(key, _)| key == "page")
+            .map_or(Some(1), |(_, n)| n.parse().ok()),
+        "jable.tv" | "www.jable.tv" => {
+            let tail = url
+                .path()
+                .strip_prefix("/categories/chinese-subtitle/")?
+                .trim_end_matches('/');
+            if tail.is_empty() {
+                Some(1)
+            } else {
+                tail.parse().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
 pub async fn scan(client: &Client, url: &str) -> Result<Catalog> {
-    let page = page(client, url).await?;
+    catalog(page(client, url).await?)
+}
+
+fn catalog(page: Page) -> Result<Catalog> {
     let doc = Html::parse_document(&page.html);
+    let current = page_number(&page.url).unwrap_or(1);
+    // 只信任同一分类的页码。下一次请求用已保存的筛选重新构造，不跟随任意外链。
+    let has_next = doc
+        .select(&sel("a[href]"))
+        .filter_map(|a| {
+            let url = page.url.join(a.attr("href")?).ok()?;
+            if url.origin() != page.url.origin() {
+                return None;
+            }
+            page_number(&url)
+        })
+        .any(|number| number == current.saturating_add(1));
     let mut seen = std::collections::HashMap::new();
     let mut links: Vec<CatalogLink> = vec![];
     let images = sel("img[alt]");
@@ -135,6 +174,7 @@ pub async fn scan(client: &Client, url: &str) -> Result<Catalog> {
         };
         let index = *seen.entry((site, raw.clone())).or_insert_with(|| {
             links.push(CatalogLink {
+                site,
                 url,
                 title: String::new(),
             });
@@ -160,10 +200,20 @@ pub async fn scan(client: &Client, url: &str) -> Result<Catalog> {
             }
         }
     }
-    ensure!(!links.is_empty(), "{} · 页面未找到影片链接", page.status);
+    let empty = matches!(page.url.host_str(), Some("getav.co" | "getav.net"))
+        && doc
+            .select(&sel("h3, p"))
+            .any(|p| p.text().any(|s| s.trim() == "暂无视频"));
+    ensure!(
+        !links.is_empty() || empty,
+        "{} · 页面未找到影片链接",
+        page.status
+    );
     Ok(Catalog {
         status: page.status,
         links,
+        page: current,
+        has_next,
     })
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -180,6 +230,8 @@ struct Movie {
     series: Option<String>,
     genres: Vec<String>,
     actors: Vec<String>,
+    #[serde(default)]
+    actor_slots: Vec<usize>,
     stills: Vec<stills::Still>,
     #[serde(skip)]
     cover: String,
@@ -194,8 +246,29 @@ impl Movie {
         }
     }
 
+    // 历史演员可能重复。保留原文件编号，避免后续演员误用前一人的照片。
+    fn restore_actors(&mut self, names: Vec<String>, slots: Vec<usize>, dir: &str) {
+        for (i, name) in names.iter().enumerate() {
+            let slot = slots.get(i).copied().unwrap_or(i);
+            let before = self.actors.len();
+            self.add_actor(name, String::new(), "");
+            if self.actors.len() > before {
+                self.actor_slots[before] = slot;
+            } else if let Some(j) = self.actors.iter().position(|a| a == Self::actor_name(name)) {
+                let current = self.actor_slots[j];
+                if !std::path::Path::new(&format!("{dir}/actors/{current}.jpg")).is_file()
+                    && std::path::Path::new(&format!("{dir}/actors/{slot}.jpg")).is_file()
+                {
+                    self.actor_slots[j] = slot;
+                }
+            }
+        }
+    }
+    fn actor_name(raw: &str) -> &str {
+        raw.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}'))
+    }
     fn add_actor(&mut self, raw: &str, portrait: String, referer: &str) {
-        let name = raw.trim();
+        let name = Self::actor_name(raw);
         if name.is_empty() {
             return;
         }
@@ -210,6 +283,8 @@ impl Movie {
             }
             return;
         }
+        self.actor_slots
+            .push(self.actor_slots.iter().max().map_or(0, |n| n + 1));
         self.actors.push(name.to_owned());
         self.portraits.push((portrait, referer.to_string()));
     }
@@ -331,32 +406,69 @@ fn xml(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
-fn nfo(m: &Movie, id: &str, site: &str, dir: &str) -> String {
+// trim.media 0.10.0 resolves relative actor thumbs through an existing item.
+// A new movie may not be in the index yet. Use the published fnOS path,
+// never the temporary download directory or a desktop/container path.
+fn actor_thumb(target: &std::path::Path, slot: usize) -> String {
+    let relative = format!("actors/{slot}.jpg");
+    let Some(path) = target.to_str() else {
+        return relative;
+    };
+    if path
+        .strip_prefix("/vol")
+        .and_then(|s| s.split_once('/'))
+        .is_some_and(|(volume, _)| !volume.is_empty() && volume.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return format!("{path}/{relative}");
+    }
+    relative
+}
+
+fn nfo(m: &Movie, dir: &str, target: &std::path::Path) -> String {
+    let resolved = target
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(target.file_name())
+        .map(|(parent, file)| parent.join(file));
+    let target = if target.is_absolute() {
+        target
+    } else {
+        resolved.as_deref().unwrap_or(target)
+    };
     let mut s = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<movie>\n");
     for (tag, v) in [
         ("title", m.title.as_str()),
         ("originaltitle", &m.title),
-        ("id", m.version.code.as_str()),
         ("plot", &m.plot),
         ("outline", &m.plot),
         ("premiered", &m.date),
         ("year", m.date.get(..4).unwrap_or("")),
         ("studio", &m.studio),
         ("director", &m.director),
-        ("set", m.series.as_deref().unwrap_or_default()),
     ] {
         if !v.is_empty() {
             s += &format!("  <{tag}>{}</{tag}>\n", xml(v))
         }
     }
-    s += &format!(
-        "  <uniqueid type=\"{}\" default=\"true\">{id}</uniqueid>\n",
-        site.to_lowercase()
-    );
-    s += &format!(
-        "  <tag>{}</tag>\n  <sorttitle>{} {}</sorttitle>\n",
-        m.version.label, m.version.code, m.version.label
-    );
+    let sort = format!("{} {}", m.version.code, m.version.label);
+    if !sort.trim().is_empty() {
+        s += &format!("  <sorttitle>{}</sorttitle>\n", xml(sort.trim()));
+    }
+    let mut tags = std::collections::HashSet::new();
+    for tag in [
+        Some(&m.version.label),
+        Some(&m.version.code),
+        m.series.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(&m.genres)
+    {
+        let tag = tag.trim();
+        if !tag.is_empty() && tags.insert(tag) {
+            s += &format!("  <tag>{}</tag>\n", xml(tag));
+        }
+    }
     if m.duration > 0 {
         s += &format!("  <runtime>{}</runtime>\n", ((m.duration + 30) / 60).max(1));
     }
@@ -366,12 +478,13 @@ fn nfo(m: &Movie, id: &str, site: &str, dir: &str) -> String {
         }
     }
     for g in &m.genres {
-        s += &format!("  <genre>{0}</genre>\n  <tag>{0}</tag>\n", xml(g))
+        s += &format!("  <genre>{}</genre>\n", xml(g))
     }
     for (i, a) in m.actors.iter().enumerate() {
         s += &format!("  <actor><name>{}</name>", xml(a));
-        if fs::exists(format!("{dir}/actors/{i}.jpg")).unwrap_or(false) {
-            s += &format!("<thumb>actors/{i}.jpg</thumb>")
+        let i = m.actor_slots.get(i).copied().unwrap_or(i);
+        if fs::metadata(format!("{dir}/actors/{i}.jpg")).is_ok_and(|f| f.is_file() && f.len() > 0) {
+            s += &format!("<thumb>{}</thumb>", xml(&actor_thumb(target, i)))
         }
         s += "</actor>\n"
     }
@@ -421,7 +534,6 @@ struct Source<'a> {
 pub struct Detail {
     movie: Movie,
     url: String,
-    site: &'static str,
     html: String,
     public_stream: Result<Option<String>>,
 }
@@ -469,7 +581,6 @@ impl Source<'_> {
         Ok(Detail {
             movie,
             url: url.to_owned(),
-            site,
             html: detail.html,
             public_stream,
         })
@@ -485,7 +596,6 @@ pub async fn download(
     progress: &Progress,
 ) -> Result<Option<Value>> {
     let url = detail.url.as_str();
-    let site = detail.site;
     let mut m = detail.movie;
     let public_stream = detail.public_stream?;
     let html = detail.html.replace("\\/", "/").replace("\\u0026", "&");
@@ -598,7 +708,7 @@ pub async fn download(
     }
     media::verify(&video, &mut m, cached.as_ref(), url, proxy, c.timeout).await?;
     let id = m.version.file.as_str();
-    fs::write(format!("{dir}/{id}.nfo"), nfo(&m, id, site, &dir))?;
+    fs::write(format!("{dir}/{id}.nfo"), nfo(&m, &dir, &target))?;
     storage::publish(work, &target, id, m.bytes).await?;
     if let Some(data) = cached {
         let _ = data.finish();
@@ -608,6 +718,41 @@ pub async fn download(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn historical_duplicate_keeps_portrait() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_str().unwrap();
+        fs::create_dir(temp.path().join("actors")).unwrap();
+        fs::write(temp.path().join("actors/2.jpg"), b"test").unwrap();
+        let mut m = Movie::default();
+        m.restore_actors(
+            vec![
+                "吉野笃史".into(),
+                "彩月七緒".into(),
+                "彩月七緒".into(),
+                "乙".into(),
+            ],
+            vec![],
+            dir,
+        );
+        m.add_actor(" 彩月七緒\u{200b}", "photo".into(), "");
+        m.add_actor("丙", String::new(), "");
+        assert_eq!(m.actor_slots, [0, 2, 3, 4]);
+        assert_eq!(m.portraits[1].0, "photo");
+        let xml = nfo(&m, dir, temp.path());
+        let nas = nfo(&m, dir, std::path::Path::new("/vol2/1000/A&B/CJOD-553"));
+        assert!(nas.contains("<thumb>/vol2/1000/A&amp;B/CJOD-553/actors/2.jpg</thumb>"));
+        assert_eq!(nas.matches("<thumb>").count(), 1);
+        let saved: Movie = serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+        let mut refreshed = Movie::default();
+        refreshed.restore_actors(saved.actors, saved.actor_slots, dir);
+        assert_eq!(nfo(&refreshed, dir, temp.path()), xml);
+        fs::write(temp.path().join("actors/2.jpg"), b"").unwrap();
+        assert!(!nfo(&refreshed, dir, temp.path()).contains("<thumb>"));
+        assert_eq!(xml.matches("彩月七緒").count(), 1);
+        assert!(xml.contains("<name>彩月七緒</name><thumb>actors/2.jpg</thumb>"));
+    }
+
     use super::*;
     use tower_http::compression::CompressionLayer;
 
@@ -717,6 +862,42 @@ mod tests {
             );
         }
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_recognizes_pagination_and_empty_filters() -> Result<()> {
+        let parse = |url: &str, html: &str| {
+            catalog(Page {
+                url: Url::parse(url).unwrap(),
+                html: html.to_owned(),
+                status: "HTTP/2 200".into(),
+            })
+        };
+        let url = "https://getav.co/zh/hot?page=3&sort=weekly&year=2026";
+        let link = r#"<a href="/zh/videos/test-01">示例标题</a>"#;
+        let page = parse(
+            url,
+            &format!(r#"{link}<a href="/zh/hot?page=4&amp;sort=weekly&amp;year=2026">4</a>"#),
+        )?;
+        assert_eq!(page.page, 3);
+        assert!(page.has_next);
+        let end = parse(
+            url,
+            &format!(
+                r#"{link}<a href="/zh/hot?page=2">2</a><a href="https://elsewhere.example/zh/hot?page=4">4</a>"#
+            ),
+        )?;
+        assert!(!end.has_next);
+        assert!(parse(url, "<h3>暂无视频</h3>")?.links.is_empty());
+        assert!(parse(url, "<main>加载失败</main>").is_err());
+        let page = parse(
+            &format!("{JABLE}2/"),
+            r#"<a href="/videos/test-02/">示例</a>
+            <a href="/categories/chinese-subtitle/3/">03</a>"#,
+        )?;
+        assert_eq!(page.page, 2);
+        assert!(page.has_next);
         Ok(())
     }
 
@@ -934,7 +1115,6 @@ mod tests {
                 ..Default::default()
             },
             url: origin.clone(),
-            site: "Jable",
             html: String::new(),
             public_stream: Ok(Some(format!("{origin}/index.m3u8"))),
         };
@@ -1170,8 +1350,8 @@ mod tests {
         assert_eq!(fs::read_dir(&selected)?.count(), 1);
         let dir = selected.join(&id);
         let nfo = fs::read_to_string(dir.join(format!("{id}.nfo")))?;
-        assert!(nfo.contains(&format!("<id>{base_code}</id>")));
-        assert!(nfo.contains(&format!(">{id}</uniqueid>")));
+        assert!(nfo.contains(&format!("<tag>{base_code}</tag>")));
+        assert!(!nfo.contains("<uniqueid"));
         assert!(nfo.contains("<tag>无码流出 · 中文字幕</tag>"));
         for expected in [
             "<title>A &amp; B</title>",

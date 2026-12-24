@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, mkdirSync, cpSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, join, delimiter } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 const cwd = mkdtempSync(join(tmpdir(), "avd-")),
@@ -131,6 +132,25 @@ async function checkLogin() {
   }
 }
 let browser;
+const probes = [];
+async function testNode(name) {
+  // 仅记录本机测试代理收到的连接，不转发到真实站点。
+  const proxy = createServer();
+  const requests = [];
+  proxy.on("connect", (req, socket) => {
+    requests.push(req.url);
+    socket.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+  });
+  await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  probes.push(proxy);
+  return {
+    name,
+    type: "http",
+    server: "127.0.0.1",
+    port: proxy.address().port,
+    requests,
+  };
+}
 try {
   await ready();
   await checkLogin();
@@ -245,7 +265,7 @@ try {
   );
   await click("网络代理");
   await click("内置代理");
-  await p.getByText("网络设置尚未保存，请先保存再测试。").waitFor();
+  await p.getByText(/可先测试所选设置/).waitFor();
   assert.equal(await p.locator("footer button:disabled").count(), 1);
   await p
     .locator("textarea")
@@ -259,7 +279,9 @@ try {
   await p
     .locator("option", { hasText: "Local" })
     .waitFor({ state: "attached" });
-  await p.getByText("当前使用内置代理。测试仅检查网络和两个分类页。").waitFor();
+  await p
+    .getByText("当前使用内置代理 · 自动测速选择。测试仅检查网络和两个分类页。")
+    .waitFor();
   const input = p.locator("#subscription");
   assert.equal(await input.inputValue(), "");
   await input.fill("proxies: []");
@@ -268,8 +290,12 @@ try {
   const current = async () => (await p.request.get(url + "/api/state")).json();
   assert.deepEqual((await current()).nodes, ["Local"]);
   assert.equal(await p.locator("select").isDisabled(), true);
+  const primary = await testNode("Next");
+  const alternate = await testNode("Alternate");
   await input.fill(
-    "proxies: [{name: Next, type: http, server: 127.0.0.1, port: 7890}]",
+    JSON.stringify({
+      proxies: [primary, alternate].map(({ requests, ...node }) => node),
+    }),
   );
   let loads = 0;
   p.on("request", (request) => {
@@ -277,18 +303,50 @@ try {
   });
   await click("加载节点");
   await p.locator("option", { hasText: "Next" }).waitFor({ state: "attached" });
-  await p.getByText("已加载 1 个节点").waitFor();
+  await p.getByText("已加载 2 个节点").waitFor();
   assert.deepEqual((await current()).nodes, ["Local"]);
   await checkLayout("proxy");
   await p.locator("select").selectOption("Next");
+  const beforeTest = await current();
+  await click("测试连接");
+  await p
+    .getByText("测试结果 · 内置代理 · Next（未保存）")
+    .waitFor({ timeout: 25000 });
+  assert.equal(await p.locator(".connection-check").count(), 3);
+  assert(primary.requests.length >= 3);
+  assert.equal(alternate.requests.length, 0);
+  assert.deepEqual((await current()).config, beforeTest.config);
+  assert.deepEqual((await current()).nodes, ["Local"]);
+  assert.equal((await current()).revision, beforeTest.revision);
+  await click("站点订阅");
+  const onlySites = p.waitForResponse((r) => r.url().endsWith("/save"));
   await click("保存设置");
-  await p.getByText("设置已保存").waitFor();
+  assert.equal((await onlySites).status(), 200);
+  assert.deepEqual((await current()).nodes, ["Local"]);
+  await click("网络代理");
+  assert.equal(await p.locator("select").inputValue(), "Next");
+  const applyNext = p.waitForResponse((r) => r.url().endsWith("/save"));
+  await click("保存设置");
+  assert.equal((await applyNext).status(), 200);
+  await p.getByText(/当前使用内置代理 · Next。测试仅检查/).waitFor();
   const savedProxy = await current();
   assert.equal(loads, 1);
   assert.equal(savedProxy.config.node, "Next");
   assert.equal(savedProxy.config.subscription, "••••••");
-  assert.deepEqual(savedProxy.nodes, ["Next"]);
+  assert.deepEqual(savedProxy.nodes, ["Next", "Alternate"]);
   assert.equal(await input.inputValue(), "");
+  const previousCount = primary.requests.length;
+  await p.locator("select").selectOption("Alternate");
+  await click("测试连接");
+  await p
+    .getByText("测试结果 · 内置代理 · Alternate（未保存）")
+    .waitFor({ timeout: 25000 });
+  assert(alternate.requests.length >= 3);
+  assert.equal(primary.requests.length, previousCount);
+  assert.deepEqual((await current()).config, savedProxy.config);
+  assert.equal(loads, 1);
+  await p.locator("select").selectOption("Next");
+  await p.locator(".connection-check").first().waitFor({ state: "detached" });
   const invalidNode = await p.request.post(url + "/api/save", {
     data: { ...savedProxy.config, node: "Local" },
   });
@@ -303,7 +361,7 @@ try {
   assert.deepEqual((await current()).nodes, ["Replacement"]);
   assert.equal(loads, 2);
   await click("加载节点");
-  await p.getByText("网络设置尚未保存，请先保存再测试。").waitFor();
+  await p.getByText(/可先测试所选设置/).waitFor();
   const anotherPreview = await p.request.post(url + "/api/subscription", {
     data: JSON.stringify(
       "proxies: [{name: Other, type: http, server: 127.0.0.1, port: 7890}]",
@@ -311,6 +369,9 @@ try {
     headers: { "content-type": "application/json" },
   });
   assert.equal(anotherPreview.status(), 200);
+  await click("测试连接");
+  await p.getByRole("alert").filter({ hasText: "请重新加载节点" }).waitFor();
+  assert.deepEqual((await current()).nodes, ["Replacement"]);
   await click("保存设置");
   await p.getByRole("alert").filter({ hasText: "请重新加载节点" }).waitFor();
   assert.deepEqual((await current()).nodes, ["Replacement"]);
@@ -331,12 +392,69 @@ try {
   assert.equal(await p.getByText("连接失败，请检查代理地址和网络").count(), 3);
   await p.locator("input").fill("http://127.0.0.1:7890");
   assert.equal(await p.locator(".connection-check").count(), 0);
-  assert.equal(await p.locator("footer button:disabled").count(), 1);
+  assert.equal(await p.locator("footer button:disabled").count(), 0);
   await click("保存设置");
   await p.getByText("当前使用外部代理。测试仅检查网络和两个分类页。").waitFor();
   await click("站点订阅");
-  await p.getByText("Jable · 有码 · 中文字幕").waitFor();
-  await p.getByText("GetAV · AI 去码 · 每日热门").waitFor();
+  const siteSwitch = (name) => p.getByRole("switch", { name, exact: true });
+  const siteSelect = (name) => p.getByRole("combobox", { name });
+  const siteNumber = (name) => p.getByRole("spinbutton", { name });
+  const scan = p.getByRole("button", { name: "立即扫描" });
+  await siteSwitch("订阅 Jable").waitFor();
+  assert.equal(await siteSwitch("订阅 GetAV").isChecked(), false);
+  assert.equal(await siteSwitch("AI 去码").isChecked(), true);
+  assert.equal(await siteSelect("发行年份").inputValue(), "");
+  assert.equal(await siteNumber("每站每轮页数").inputValue(), "2");
+  await siteSwitch("订阅 GetAV").click();
+  await click("无码");
+  assert.equal(await siteSwitch("AI 去码").isChecked(), false);
+  await siteSwitch("AI 去码").click();
+  await p.getByText(/同时筛选无码和 AI 去码可能没有结果/).waitFor();
+  await siteSwitch("AI 去码").click();
+  await siteSwitch("单人作品").click();
+  await siteSwitch("4K").click();
+  await siteSwitch("中文字幕").click();
+  assert.equal(
+    await p
+      .getByRole("button", { name: "精校字幕" })
+      .getAttribute("aria-pressed"),
+    "true",
+  );
+  await click("全部字幕");
+  await siteSelect("发行年份").selectOption("2026");
+  await siteSelect("热门榜单").selectOption("weekly");
+  await siteSelect("时长").selectOption("veryLong");
+  await siteNumber("每站每轮页数").fill("4");
+  await siteNumber("截止页码").fill("15");
+  assert(await scan.isDisabled());
+  await p.locator("output").waitFor({ state: "detached" });
+  await checkLayout("sites-filtered");
+  // 保持站点关闭，在隔离的数据库中检查筛选保存，不给真实站点添加下载。
+  await siteSwitch("订阅 GetAV").click();
+  const savedSites = p.waitForResponse((r) => r.url().endsWith("/save"));
+  await click("保存设置");
+  assert.equal((await savedSites).status(), 200);
+  const { config: withFilters } = await current();
+  assert.deepEqual(withFilters.getav_filters, {
+    censorship: "uncensored",
+    ai: false,
+    solo: true,
+    uhd: true,
+    subtitles: "all",
+    sort: "weekly",
+    year: 2026,
+    duration: "veryLong",
+  });
+  assert.deepEqual(withFilters.paging, { per_scan: 4, limit: 15 });
+  await p.reload();
+  await click("站点订阅");
+  assert.equal(await siteSelect("发行年份").inputValue(), "2026");
+  assert.equal(await siteSwitch("中文字幕").isChecked(), true);
+  assert.equal(await siteNumber("截止页码").inputValue(), "15");
+  await click("重置筛选");
+  assert.equal(await siteSelect("发行年份").inputValue(), "");
+  assert.equal(await siteSwitch("中文字幕").isChecked(), false);
+  assert.equal(await p.getByRole("button", { name: "全部字幕" }).count(), 0);
   await click("添加影片");
   const link = p.locator('input[name="link"]');
   await link.fill("https://getav.co/zh/videos/test-01");
@@ -416,17 +534,70 @@ try {
   await checkLayout("library");
   assert.equal(await p.locator(".edition-labels span").count(), 3);
   await p.locator(".search input").fill("有码");
+  let releaseStream;
+  const holdStream = new Promise((resolve) => (releaseStream = resolve));
+  const mediaPath = "**/TEST-01-M-C.mp4";
+  await p.route(mediaPath, async (route) => {
+    await holdStream;
+    await route.continue();
+  });
   await p.getByText("播放检测").click();
+  await p.locator('video[aria-busy="true"]').waitFor();
+  await p.getByText("正在加载视频…").waitFor();
+  assert(p.url().includes("#/watch?code=TEST-01"));
+  assert.equal(await p.locator("dialog[open], aside").count(), 0);
+  const height = () =>
+    p.locator("video").evaluate((v) => v.getBoundingClientRect().height);
+  const loadingHeight = await height();
+  assert(loadingHeight > 200);
+  await p.screenshot({ path: join(tmpdir(), "avd-player-loading.png") });
+  releaseStream();
+  await p.waitForFunction(
+    () => document.querySelector("video").currentTime > 0,
+  );
+  assert.equal(await height(), loadingHeight);
+  assert.equal(await p.getByText("正在加载视频…").count(), 0);
+  await p.unroute(mediaPath);
+  await click("全屏");
+  await p.waitForFunction(() =>
+    document.fullscreenElement?.classList.contains("player-frame"),
+  );
+  await click("退出全屏");
+  await p.waitForFunction(() => !document.fullscreenElement);
+  assert.equal(await height(), loadingHeight);
+  // 内嵌网页可能没有浏览器全屏权限，仍可使用整个应用窗口。
+  await p.locator(".player-frame").evaluate((f) => {
+    f.requestFullscreen = () => Promise.reject(new Error("unavailable"));
+  });
+  await click("全屏");
+  await p.locator('.player-frame[data-expanded="true"]').waitFor();
+  assert.equal(await height(), await p.evaluate(() => innerHeight));
+  await p.keyboard.press("Escape");
+  await p.locator('.player-frame[data-expanded="false"]').waitFor();
+  assert.equal(await height(), loadingHeight);
   assert.equal(
     await p.locator('.versions [aria-pressed="true"] span').first().innerText(),
     "有码 · 中文字幕",
   );
-  await click("关闭");
+  await click("返回媒体库");
+  assert.equal(await p.locator(".search input").inputValue(), "有码");
   await click("清空搜索");
   await p
     .locator('.gridbox img[src*="TEST-01-U-C"]')
     .waitFor({ state: "attached" });
+  const failedPath = "**/TEST-01-U-C.mp4";
+  await p.route(failedPath, (route) =>
+    route.fulfill({ status: 503, body: "" }),
+  );
   await p.getByText("播放检测").click();
+  await p.getByRole("alert").filter({ hasText: "视频无法播放" }).waitFor();
+  assert.equal(await height(), loadingHeight);
+  await p.unroute(failedPath);
+  await click("重试");
+  await p.waitForFunction(
+    () => document.querySelector("video").readyState >= 3,
+  );
+  assert.equal(await height(), loadingHeight);
   assert.equal(
     await p.locator('.versions [aria-pressed="true"] span').first().innerText(),
     "无码流出 · 中文字幕",
@@ -449,6 +620,13 @@ try {
   await p.waitForFunction(
     () => document.querySelector("video")?.currentTime > 0,
   );
+  assert.equal(await height(), loadingHeight);
+  assert(p.url().includes("id=TEST-01-A-C"));
+  await p.reload();
+  await p.waitForFunction(() =>
+    document.querySelector("video")?.currentSrc.endsWith("TEST-01-A-C.mp4"),
+  );
+  await p.locator("video").evaluate((v) => v.play());
   await p.locator("video").evaluate((v) => (v.currentTime = 2.5));
   await p.waitForFunction(
     () => document.querySelector("video").currentTime > 2.6,
@@ -488,13 +666,17 @@ try {
     );
     assert.equal(
       await p
-        .locator("dialog[open]")
+        .locator(".watch-page")
         .evaluate((d) => d.clientWidth >= d.scrollWidth),
       true,
     );
     await p.locator("video").evaluate((v) => {
       v.pause();
       v.currentTime = 1;
+    });
+    await p.screenshot({
+      path: join(tmpdir(), "avd-player-" + width + ".png"),
+      fullPage: true,
     });
     await click("查看第 1 张剧照");
     await click("下一张");
@@ -510,7 +692,7 @@ try {
       true,
     );
     await p.keyboard.press("Escape");
-    assert.equal(await p.locator("dialog[open]").count(), 1);
+    assert.equal(await p.locator("dialog[open]").count(), 0);
     assert.equal(await p.locator("video").evaluate((v) => v.paused), true);
   }
   await click("剧情");
@@ -542,7 +724,7 @@ try {
   assert.equal(existsSync(join(selected, "TEST-01-U-C", "private.jpg")), true);
   assert.equal(existsSync(join(root, "TEST-01/TEST-01.mp4")), true);
   assert.equal(existsSync(join(cwd, "library/videos/TEST-01-A-C")), false);
-  await click("关闭");
+  await click("返回媒体库");
   const isolated = new DatabaseSync(join(cwd, "library/avd.db"));
   isolated
     .prepare(
@@ -740,7 +922,8 @@ try {
   await p.waitForFunction(
     () => document.querySelector("video")?.currentTime > 0,
   );
-  await click("关闭");
+  await click("返回下载任务");
+  await p.getByText("PAGE-002", { exact: true }).waitFor();
   await click("媒体库");
   const librarySearch = p.locator(".search input");
   assert.equal(await librarySearch.inputValue(), "");
@@ -760,12 +943,26 @@ try {
   await p.getByText("分页样片 2 渡口 Alpha%_测试").click();
   await p.getByText("仅在详情中读取").waitFor();
   assert.equal(await p.locator(".versions button").count(), 2);
-  await click("关闭");
+  await p.goBack();
+  await p.getByText("2 个版本").waitFor();
+  assert.equal(await p.locator(".gridbox button").count(), 5);
   await click("清空搜索");
   await p.getByText("共 54 项").waitFor();
   await checkLayout("paged-library");
+  await click("下载任务");
+  await p.getByText("PAGE-002", { exact: true }).waitFor();
+  await click("播放");
+  await p.locator("video").waitFor();
+  await p.reload();
+  await p.locator("video").waitFor();
+  await click("返回下载任务");
+  await p
+    .locator('nav button[aria-current="true"]')
+    .filter({ hasText: "下载任务" })
+    .waitFor();
   console.log("E2E PASS");
 } finally {
+  for (const proxy of probes) proxy.close();
   server.kill();
   await browser?.close();
   await new Promise((r) => setTimeout(r, 300));

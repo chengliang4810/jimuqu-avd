@@ -1,0 +1,138 @@
+import React, { useEffect, useRef, useState } from "react";
+import { ArrowLeft, RefreshCw } from "lucide-react";
+import { Button } from "./button";
+import { Movie, PlayerStatus } from "./movie";
+
+const prefix = "#/watch?";
+
+export function useWatch(tab) {
+  const [hash, setHash] = useState(location.hash);
+  const previousTop = useRef(null);
+  const params = new URLSearchParams(
+    hash.startsWith(prefix) ? hash.slice(prefix.length) : "",
+  );
+  const code = params.get("code");
+  const id = params.get("id");
+
+  useEffect(() => {
+    const sync = () => setHash(location.hash);
+    window.addEventListener("popstate", sync);
+    window.addEventListener("hashchange", sync);
+    return () => {
+      window.removeEventListener("popstate", sync);
+      window.removeEventListener("hashchange", sync);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (code) window.scrollTo(0, 0);
+    else if (previousTop.current !== null) {
+      window.scrollTo(0, previousTop.current);
+      previousTop.current = null;
+    }
+  }, [code]);
+
+  function open(job) {
+    const link =
+      prefix +
+      new URLSearchParams({ code: job.code ?? job.meta.code, id: job.id });
+    if (code) {
+      history.replaceState(history.state, "", link);
+    } else {
+      previousTop.current = window.scrollY;
+      history.pushState({ avdFrom: tab }, "", link);
+    }
+    setHash(link);
+  }
+
+  function leave(searching = false) {
+    if (!searching && history.state?.avdFrom != null) {
+      history.back();
+      return;
+    }
+    previousTop.current = 0;
+    history.replaceState(null, "", location.pathname + location.search);
+    setHash("");
+  }
+  return { code, id, open, leave };
+}
+
+export function WatchPage({ watch, fromTasks, post, filter, notify }) {
+  const { code, id } = watch;
+  const [versions, setVersions] = useState([]);
+  const [error, setError] = useState("");
+  const [attempt, retry] = useState(0);
+  const [updating, setUpdating] = useState(false);
+  const current = versions.find((j) => j.id === id) ?? versions[0];
+
+  useEffect(() => {
+    let active = true;
+    post("movie", code)
+      .then((r) => r.json())
+      .then((jobs) => {
+        if (active) setVersions(jobs);
+      })
+      .catch((e) => {
+        if (active) setError(e.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [code, attempt, post]);
+
+  async function reload() {
+    setUpdating(true);
+    try {
+      await post("refresh", current.id);
+      setVersions(await (await post("movie", code)).json());
+      notify("影片资料和 NFO 已更新");
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      setUpdating(false);
+    }
+  }
+
+  return (
+    <main className="watch-page">
+      <header className="movie-bar">
+        <Button variant="ghost" size="sm" onClick={() => watch.leave()}>
+          <ArrowLeft />
+          {fromTasks ? "返回下载任务" : "返回媒体库"}
+        </Button>
+        <h1>{code}</h1>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={reload}
+          disabled={!current || updating}
+        >
+          <RefreshCw className={updating ? "animate-spin" : ""} />
+          {updating ? "刷新中" : "刷新资料"}
+        </Button>
+      </header>
+      {current ? (
+        <Movie
+          key={current.meta.file}
+          current={current}
+          versions={versions}
+          play={watch.open}
+          filter={(tag) => {
+            watch.leave(true);
+            filter(tag);
+          }}
+        />
+      ) : (
+        <div className="player-frame">
+          <PlayerStatus
+            error={error}
+            retry={() => {
+              setError("");
+              retry((n) => n + 1);
+            }}
+          />
+        </div>
+      )}
+    </main>
+  );
+}

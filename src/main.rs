@@ -6,6 +6,7 @@ mod list;
 mod network;
 mod sites;
 mod storage;
+mod subscriptions;
 use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
@@ -30,6 +31,10 @@ const DATABASE: &str = "library/avd.db";
 struct Config {
     jable: bool,
     getav: bool,
+    #[serde(default)]
+    getav_filters: subscriptions::Filters,
+    #[serde(default)]
+    paging: subscriptions::Paging,
     minutes: u32,
     parallel: usize,
     retries: u32,
@@ -52,6 +57,8 @@ impl Default for Config {
         Self {
             jable: false,
             getav: false,
+            getav_filters: Default::default(),
+            paging: Default::default(),
             minutes: 10,
             parallel: 3,
             retries: 2,
@@ -88,6 +95,7 @@ struct App {
     net: network::Net,
     preview: Option<Arc<network::Subscription>>,
     scan: bool,
+    scanning: bool,
     logs: Vec<LogEntry>,
     running: std::collections::HashMap<String, ActiveJob>,
 }
@@ -105,20 +113,26 @@ impl App {
         let (raw, site, url) = sites::identify(url)?;
         let code = version::standard(&raw);
         let manual = subscription.is_empty();
-        let hint = match site {
-            "GetAV"
-                if manual
-                    && reqwest::Url::parse(&url)?
-                        .query_pairs()
-                        .any(|(key, value)| key == "uc" && value == "0") =>
+        let hint = if site == "GetAV" && manual {
+            if reqwest::Url::parse(&url)?
+                .query_pairs()
+                .any(|(key, value)| key == "uc" && value == "0")
             {
                 "raw"
+            } else {
+                "getav"
             }
-            "GetAV" => "getav",
-            _ => subscription,
+        } else {
+            subscription
         };
         let version = Version::detect(&raw, site, hint, "", &[]);
-        let id = format!("{code}~{site}~{raw}~{}", version.kind);
+        // 不同筛选和手动添加可能指向同一个原版，复用同一个任务。
+        let key = if matches!(hint, "censored" | "uncensored") {
+            Version::detect(&raw, site, "raw", "", &[]).kind
+        } else {
+            version.kind.clone()
+        };
+        let id = format!("{code}~{site}~{raw}~{key}");
         let added = self.db.execute(
             "insert into jobs(id,site,url,status,meta) values(?,?,?,'queued',?)
              on conflict(id) do update set status='queued',attempts=0,error='',meta=excluded.meta,url=excluded.url
@@ -150,7 +164,9 @@ impl App {
             .subscription
             .as_ref()
             .map_or(&[][..], |s| s.nodes.as_slice());
-        json!({"config":config,"revision":self.db.total_changes(),"progress":progress,"logs":self.logs,"nodes":nodes})
+        json!({"config":config,"revision":self.db.total_changes(),"progress":progress,
+            "logs":self.logs,"nodes":nodes,"scanning":self.scanning,
+            "next_pages":subscriptions::next_pages(&self.db)})
     }
     fn remove_version(&self, id: &str, version: &Version) -> Result<()> {
         storage::remove(version)?;
@@ -203,6 +219,9 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
     if op == "folders" {
         return storage::folders().await;
     }
+    if op == "test" {
+        return network::trial(&a, serde_json::from_value(v)?).await;
+    }
     if op == "subscription" {
         let source = match v.as_str() {
             Some("••••••") => a.lock().await.c.subscription.clone(),
@@ -217,6 +236,8 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
     if op == "save" {
         let preview_id = v.get("preview").and_then(Value::as_str).map(str::to_owned);
         let mut c: Config = serde_json::from_value(v)?;
+        c.getav_filters.validate()?;
+        c.paging.validate()?;
         ensure!(
             (1..=16).contains(&c.parallel)
                 && c.minutes > 0
@@ -234,27 +255,7 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
         );
         let (cached, reconnect, previous) = {
             let app = a.lock().await;
-            let cached = if let Some(id) = &preview_id {
-                let preview = app
-                    .preview
-                    .as_ref()
-                    .filter(|s| &s.id == id && c.mode == "internal")
-                    .ok_or_else(|| anyhow::anyhow!("节点列表已更新，请重新加载节点"))?;
-                c.subscription.clone_from(&preview.source);
-                Some(preview.clone())
-            } else {
-                if c.subscription == "••••••" {
-                    c.subscription.clone_from(&app.c.subscription);
-                }
-                app.net.subscription.clone()
-            };
-            let reconnect = preview_id.is_some()
-                || app.net.offline
-                || c.mode != app.c.mode
-                || c.proxy != app.c.proxy
-                || c.subscription != app.c.subscription
-                || c.node != app.c.node
-                || c.timeout != app.c.timeout;
+            let (cached, reconnect) = app.network_plan(&mut c, preview_id.as_deref())?;
             (cached, reconnect, app.c.clone())
         };
         if let Some(directory) = &c.directory
@@ -275,21 +276,24 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
                 "请暂停下载再切换内置代理"
             );
         }
-        app.db.execute(
-            "insert or replace into settings values(1,?)",
-            [serde_json::to_string(&c)?],
-        )?;
+        subscriptions::save(&app.db, &previous, &c)?;
         let prune =
             c.policy != previous.policy || c.order != previous.order || c.retain != previous.retain;
         app.scan |= reconnect
             || c.jable != previous.jable
             || c.getav != previous.getav
+            || c.getav_filters != previous.getav_filters
+            || c.paging != previous.paging
             || c.minutes != previous.minutes;
         app.c = c;
         if let Some(net) = net {
             app.net = net;
         }
-        app.preview = None;
+        if let Some(id) = preview_id
+            && app.preview.as_ref().is_some_and(|s| s.id == id)
+        {
+            app.preview = None;
+        }
         if prune {
             app.prune(None)?;
         }
@@ -323,6 +327,8 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
         }
         "scan" => {
             ensure!(app.c.jable || app.c.getav, "请先在站点订阅中启用分类");
+            ensure!(!app.net.offline, "请先检查网络设置");
+            ensure!(!app.scanning, "正在扫描，请稍后再试");
             app.scan = true
         }
         "add" => {
@@ -348,12 +354,6 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
             if let Some(h) = app.running.remove(id) {
                 h.task.abort()
             }
-        }
-        "test" => {
-            ensure!(!app.net.offline, "代理未启动，请重新保存网络设置");
-            let client = app.net.client.clone();
-            drop(app);
-            return Ok(network::test(&client).await);
         }
         _ => anyhow::bail!("未知操作"),
     }
@@ -406,41 +406,17 @@ async fn worker(a: Shared) -> Result<()> {
         if app.net.offline {
             continue;
         }
-        if app.scan || next <= tokio::time::Instant::now() {
+        if !app.scanning && (app.scan || next <= tokio::time::Instant::now()) {
             app.scan = false;
             next = tokio::time::Instant::now() + Duration::from_secs(60 * app.c.minutes as u64);
-            let c = app.c.clone();
-            let client = app.net.client.clone();
-            let state = a.clone();
-            tokio::spawn(async move {
-                for (enabled, url) in [(c.getav, sites::GETAV), (c.jable, sites::JABLE)] {
-                    if !enabled {
-                        continue;
-                    }
-                    let result = sites::scan(&client, url).await;
-                    let mut app = state.lock().await;
-                    let msg = match result {
-                        Ok(catalog) => {
-                            let subscription = if url == sites::JABLE {
-                                "jable"
-                            } else {
-                                "getav"
-                            };
-                            match catalog
-                                .links
-                                .iter()
-                                .map(|l| app.add(&l.url, subscription, &l.title))
-                                .sum::<Result<usize>>()
-                            {
-                                Ok(n) => format!("{} · 新增 {n} 项", catalog.status),
-                                Err(e) => e.to_string(),
-                            }
-                        }
-                        Err(e) => network::error_message(e),
-                    };
-                    app.log(format!("{url} · {msg}"));
-                }
-            });
+            if app.c.getav || app.c.jable {
+                app.scanning = true;
+                tokio::spawn(subscriptions::run(
+                    a.clone(),
+                    app.c.clone(),
+                    app.net.client.clone(),
+                ));
+            }
         }
         while app.running.len() < app.c.parallel {
             let job = app.db.query_row(
@@ -525,6 +501,18 @@ async fn worker(a: Shared) -> Result<()> {
         }
     }
 }
+fn open_database(path: &std::path::Path) -> Result<Connection> {
+    let db = Connection::open(path)?;
+    db.execute_batch("create table if not exists settings(id integer primary key,value text);
+ create table if not exists jobs(id text primary key,site text,url text,status text,meta text default '{}',error text default '',attempts integer default 0,finished integer default 0);
+ create index if not exists movie_file on jobs(json_extract(meta,'$.file')) where status='done';
+ create index if not exists job_queue on jobs(status,json_extract(meta,'$.code'));
+ update jobs set status='queued',attempts=max(0,attempts-1),meta=json_set(meta,'$.directory',json_extract(meta,'$.directory')) where status='running';")?;
+    list::create_indexes(&db)?;
+    subscriptions::init(&db)?;
+    Ok(db)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     if env::args().nth(1).as_deref() == Some("--ssh-proxy") {
@@ -545,13 +533,7 @@ async fn main() -> Result<()> {
     let bind = arg("--bind").unwrap_or("127.0.0.1:9860".into());
     fs::create_dir_all("library/videos")?;
     fs::create_dir_all(storage::TEMP)?;
-    let db = Connection::open(DATABASE)?;
-    db.execute_batch("create table if not exists settings(id integer primary key,value text);
- create table if not exists jobs(id text primary key,site text,url text,status text,meta text default '{}',error text default '',attempts integer default 0,finished integer default 0);
- create index if not exists movie_file on jobs(json_extract(meta,'$.file')) where status='done';
- create index if not exists job_queue on jobs(status,json_extract(meta,'$.code'));
- update jobs set status='queued',attempts=max(0,attempts-1),meta=json_set(meta,'$.directory',json_extract(meta,'$.directory')) where status='running';")?;
-    list::create_indexes(&db)?;
+    let db = open_database(DATABASE.as_ref())?;
     let auth = auth::Access::new(password, &db)?;
     use rusqlite::OptionalExtension;
     let mut c: Config = db
@@ -590,6 +572,7 @@ async fn main() -> Result<()> {
         net,
         preview: None,
         scan: true,
+        scanning: false,
         logs,
         running: Default::default(),
     }));

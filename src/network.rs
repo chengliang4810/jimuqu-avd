@@ -66,11 +66,83 @@ pub async fn test(client: &Client) -> Value {
             ))
         })
     };
-    let jable = category("Jable", sites::JABLE).await;
-    let getav = category("GetAV", sites::GETAV).await;
-    let https = transport.await;
+    let (https, jable, getav) = tokio::join!(
+        transport,
+        category("Jable", sites::JABLE),
+        category("GetAV", sites::GETAV)
+    );
     json!([https, jable, getav])
 }
+
+#[derive(Deserialize)]
+pub struct Trial {
+    pub mode: String,
+    #[serde(default)]
+    pub proxy: String,
+    #[serde(default)]
+    pub node: String,
+    pub timeout: Option<u64>,
+    pub preview: Option<String>,
+}
+
+// 预览只借用节点列表。临时代理仅在测试期间存活，不能替换下载器的连接。
+pub async fn trial(state: &Shared, selection: Option<Trial>) -> Result<Value> {
+    let app = state.lock().await;
+    let mut c = app.c.clone();
+    let mut preview = None;
+    if let Some(s) = selection {
+        c.mode = s.mode;
+        if c.mode == "external" {
+            c.proxy = s.proxy;
+        }
+        if c.mode == "internal" {
+            c.node = s.node;
+        }
+        c.timeout = s.timeout.unwrap_or(c.timeout);
+        preview = s.preview;
+    }
+    ensure!((5..=300).contains(&c.timeout), "超时范围为 5 至 300 秒");
+    let (cached, reconnect) = app.network_plan(&mut c, preview.as_deref())?;
+    let active = app.net.client.clone();
+    drop(app);
+    if !reconnect {
+        return Ok(test(&active).await);
+    }
+    let temporary = open(&c, cached).await?;
+    Ok(test(&temporary.client).await)
+}
+
+impl App {
+    pub fn network_plan(
+        &self,
+        c: &mut Config,
+        preview_id: Option<&str>,
+    ) -> Result<(Option<Arc<Subscription>>, bool)> {
+        let cached = if let Some(id) = preview_id {
+            let preview = self
+                .preview
+                .as_ref()
+                .filter(|s| s.id == id && c.mode == "internal")
+                .ok_or_else(|| anyhow::anyhow!("节点列表已更新，请重新加载节点"))?;
+            c.subscription.clone_from(&preview.source);
+            Some(preview.clone())
+        } else {
+            if c.subscription == "••••••" {
+                c.subscription.clone_from(&self.c.subscription);
+            }
+            self.net.subscription.clone()
+        };
+        let reconnect = preview_id.is_some()
+            || self.net.offline
+            || c.mode != self.c.mode
+            || c.proxy != self.c.proxy
+            || c.subscription != self.c.subscription
+            || c.node != self.c.node
+            || c.timeout != self.c.timeout;
+        Ok((cached, reconnect))
+    }
+}
+
 pub struct Net {
     pub offline: bool,
     pub client: Client,
@@ -100,17 +172,15 @@ async fn start_core(mut profile: Value) -> Result<(String, Option<Child>)> {
     profile["bind-address"] = json!("127.0.0.1");
     profile["allow-lan"] = json!(false);
     profile["mode"] = json!("rule");
-    let file = format!("library/{}.yaml", Uuid::new_v4());
+    let temporary = tempfile::tempdir_in("library")?;
+    let file = temporary.path().join("proxy.yaml");
     fs::write(&file, serde_yaml::to_string(&profile)?)?;
     let bin = env::current_exe()?.with_file_name(format!("concord{}", env::consts::EXE_SUFFIX));
-    let process = Command::new(bin)
-        .args(["run", "-c", &file])
+    let mut process = Command::new(bin)
+        .args(["run", "-c"])
+        .arg(&file)
         .kill_on_drop(true)
-        .spawn();
-    if process.is_err() {
-        fs::remove_file(&file)?
-    }
-    let mut process = process?;
+        .spawn()?;
     let mut child = None;
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -125,7 +195,7 @@ async fn start_core(mut profile: Value) -> Result<(String, Option<Child>)> {
             break;
         }
     }
-    fs::remove_file(file)?;
+    temporary.close()?;
     ensure!(child.is_some(), "Concord 启动失败，请检查节点配置");
     Ok((format!("http://127.0.0.1:{port}"), child))
 }
