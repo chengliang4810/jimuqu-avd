@@ -979,3 +979,24 @@ output {
   object-fit: contain;
   background: var(--color-muted);
 }
+.batch-actions,
+.batch-actions form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 14px;
+}
+.batch-actions form {
+  margin-left: auto;
+}
+#batch-limit {
+  width: 88px;
+}
+article input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  margin-right: 10px;
+  vertical-align: middle;
+  accent-color: var(--color-primary);
+}

@@ -1,5 +1,5 @@
 appname      = jimuqu-avd-native
-version      = 2.0.9
+version      = 2.0.10
 display_name = AVD
 desc         = 自动下载影片，整理简介、海报和剧照，生成飞牛影视可识别的 NFO 文件。支持网页播放和内置代理。使用系统的 FFmpeg 和 FFprobe。
 platform     = x86

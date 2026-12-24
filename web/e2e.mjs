@@ -960,6 +960,34 @@ try {
     .locator('nav button[aria-current="true"]')
     .filter({ hasText: "下载任务" })
     .waitFor();
+  const batchDb = new DatabaseSync(join(cwd, "library/avd.db"));
+  const queue = batchDb.prepare(
+    "insert into jobs(id,status,site,url,meta) values(?,'queued','Jable','',?)",
+  );
+  for (let i = 0; i < 60; i++) {
+    const code = "BATCH-" + i;
+    queue.run(code, JSON.stringify({ code, hint: "censored", title: "批量样片" }));
+  }
+  batchDb.close();
+  await taskSearch.fill("批量样片");
+  await p.getByText("BATCH-59", { exact: true }).waitFor();
+  await click("批量取消");
+  await p.getByLabel("选择 BATCH-59", { exact: true }).check();
+  await click("取消所选（1）");
+  await p.getByText("已取消 1 个任务，跳过 0 个").waitFor();
+  await p.locator("#batch-limit").fill("30");
+  await click("按数量取消");
+  await p.getByText("已取消 30 个任务，跳过 0 个").waitFor();
+  const checkBatch = new DatabaseSync(join(cwd, "library/avd.db"));
+  assert.equal(
+    checkBatch
+      .prepare(
+        "select count(*) as n from jobs where status='cancelled' and id like 'BATCH-%'",
+      )
+      .get().n,
+    31,
+  );
+  checkBatch.close();
   console.log("E2E PASS");
 } finally {
   for (const proxy of probes) proxy.close();

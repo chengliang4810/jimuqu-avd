@@ -262,6 +262,46 @@ function App() {
   const revision = watch.code ? null : state?.revision;
   const library = useList("library", tab === 0 ? revision : null, 24);
   const tasks = useList("tasks", tab === 1 ? revision : null, 24);
+  const [batch, setBatch] = useState(false);
+  const [checked, setChecked] = useState([]);
+  const [limit, setLimit] = useState("100");
+  useEffect(() => {
+    setChecked([]);
+    setBatch(false);
+  }, [tab, tasks.query]);
+  async function cancelBatch(latest) {
+    setPending("cancel-batch");
+    try {
+      const q = tasks.query.trim();
+      const ids = latest
+        ? await (
+            await post("queue-preview", { q, limit: Number(limit) })
+          ).json()
+        : checked;
+      if (!ids.length) return msg("没有可取消的排队任务");
+      const scope = latest
+        ? (q ? "搜索「" + q + "」的全部页面" : "全部页面") + "中最近加入的"
+        : "已勾选的";
+      if (
+        !confirm(
+          "确定取消" +
+            scope +
+            " " +
+            ids.length +
+            " 个排队任务？\n已开始下载的任务会跳过。保留已有分片，自动订阅继续运行。",
+        )
+      )
+        return;
+      const count = await (await post("cancel-batch", ids)).json();
+      setChecked([]);
+      msg("已取消 " + count + " 个任务，跳过 " + (ids.length - count) + " 个");
+      await refresh();
+    } catch (e) {
+      msg(e.message);
+    } finally {
+      setPending(null);
+    }
+  }
   const list = [library, tasks][tab];
   const tracking =
     !watch.code &&
@@ -452,6 +492,10 @@ function App() {
     (c.mode === "external" && !c.proxy.trim()) ||
     (c.mode === "internal" && !c.subscription.trim());
   const jobs = tasks.data?.items;
+  const queued =
+    jobs?.filter((j) => j.status === "queued").map((j) => j.id) ?? [];
+  const allPage =
+    queued.length > 0 && queued.every((id) => checked.includes(id));
   const movies = library.data?.items;
   const labels = {
     "U-C": "无码流出 · 中文字幕",
@@ -596,12 +640,86 @@ function App() {
             )}
           </>
         )}
+        {tab === 1 && jobs && (
+          <div className="batch-actions">
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => {
+                setChecked([]);
+                setBatch(!batch);
+              }}
+            >
+              {batch ? "退出批量操作" : "批量取消"}
+            </Button>
+            {batch && (
+              <>
+                <Button
+                  variant="outline"
+                  disabled={!queued.length || busy}
+                  onClick={() =>
+                    setChecked(
+                      allPage
+                        ? checked.filter((id) => !queued.includes(id))
+                        : [...new Set([...checked, ...queued])],
+                    )
+                  }
+                >
+                  {allPage ? "取消本页勾选" : "全选本页排队任务"}
+                </Button>
+                <Button
+                  disabled={busy || !checked.length}
+                  onClick={() => cancelBatch(false)}
+                >
+                  取消所选（{checked.length}）
+                </Button>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    cancelBatch(true);
+                  }}
+                >
+                  <label htmlFor="batch-limit">
+                    {tasks.query.trim() ? "搜索结果" : "全部页面"}中最近排队的
+                  </label>
+                  <Input
+                    id="batch-limit"
+                    type="number"
+                    required
+                    min="1"
+                    max="5000"
+                    value={limit}
+                    onChange={(e) => setLimit(e.target.value)}
+                  />
+                  <Button variant="outline" type="submit" disabled={busy}>
+                    按数量取消
+                  </Button>
+                </form>
+              </>
+            )}
+          </div>
+        )}
         {tab === 1 &&
           jobs &&
           (jobs.length
             ? jobs.map((j) => (
                 <article key={j.id}>
                   <div>
+                    {batch && j.status === "queued" && (
+                      <input
+                        type="checkbox"
+                        aria-label={"选择 " + j.code}
+                        disabled={busy}
+                        checked={checked.includes(j.id)}
+                        onChange={(e) =>
+                          setChecked(
+                            e.target.checked
+                              ? [...checked, j.id]
+                              : checked.filter((id) => id !== j.id),
+                          )
+                        }
+                      />
+                    )}
                     <b>{j.code}</b>
                     {j.title && j.title !== j.code && (
                       <div className="task-title">{j.title}</div>

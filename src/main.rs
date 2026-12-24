@@ -303,6 +303,8 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
     let id = v.as_str().unwrap_or_default();
     match op {
         "movie" => return list::versions(&app.db, id),
+        "queue-preview" => return list::queue_preview(&app.db, &v),
+        "cancel-batch" => return list::cancel_batch(&app.db, &v),
         "refresh" => {
             ensure!(!app.net.offline, "请先检查网络设置");
             let (url, meta) = app.db.query_row(
