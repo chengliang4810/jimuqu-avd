@@ -484,6 +484,7 @@ try {
     join(dir, "%02d.jpg"),
   ]);
   const db = new DatabaseSync(join(cwd, "library/avd.db"));
+  db.exec("PRAGMA busy_timeout=5000");
   const stmt = db.prepare(
     "insert into jobs(id,status,site,url,meta) values(?,'done',?,'',?)",
   );
@@ -530,7 +531,7 @@ try {
   db.close();
   await p.reload();
   await p.getByText("3 个版本").waitFor();
-  assert.equal(await p.locator(".gridbox button").count(), 1);
+  assert.equal(await p.locator(".gridbox .open-movie").count(), 1);
   await checkLayout("library");
   assert.equal(await p.locator(".edition-labels span").count(), 3);
   await p.locator(".search input").fill("有码");
@@ -697,8 +698,8 @@ try {
   }
   await click("剧情");
   assert.equal(await p.locator(".search input").inputValue(), "剧情");
-  await p.locator(".gridbox button").first().waitFor();
-  assert.equal(await p.locator(".gridbox button").count(), 1);
+  await p.locator(".gridbox .open-movie").first().waitFor();
+  assert.equal(await p.locator(".gridbox .open-movie").count(), 1);
   await click("清空搜索");
   await click("下载设置");
   await p
@@ -726,6 +727,7 @@ try {
   assert.equal(existsSync(join(cwd, "library/videos/TEST-01-A-C")), false);
   await click("返回媒体库");
   const isolated = new DatabaseSync(join(cwd, "library/avd.db"));
+  isolated.exec("PRAGMA busy_timeout=5000");
   isolated
     .prepare(
       "insert into jobs(id,status,site,url,meta) values('uncertain','done','GetAV','',?)",
@@ -769,7 +771,7 @@ try {
     await link.fill(address);
     await click("加入下载队列");
     await p
-      .locator("article")
+      .locator(".task-table tbody tr")
       .filter({ hasText: "TEST-234" })
       .filter({ hasText: edition })
       .waitFor();
@@ -783,7 +785,10 @@ try {
     .waitFor();
   await click("关闭");
   assert.equal(
-    await p.locator("article").filter({ hasText: "TEST-234" }).count(),
+    await p
+      .locator(".task-table tbody tr")
+      .filter({ hasText: "TEST-234" })
+      .count(),
     3,
   );
   await checkLayout("tasks");
@@ -829,6 +834,7 @@ try {
   assert.equal(await same.textContent(), displayed.text);
   await checkLayout("logs");
   const seed = new DatabaseSync(join(cwd, "library/avd.db"));
+  seed.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE");
   const insert = seed.prepare(
     "insert into jobs(id,status,site,url,meta) values(?,?,'Jable','',?)",
   );
@@ -873,6 +879,7 @@ try {
       }),
     );
   }
+  seed.exec("COMMIT");
   seed.close();
   const pageRequest = async (query) =>
     p.request.get(url + "/api/list?" + new URLSearchParams(query));
@@ -890,21 +897,21 @@ try {
   const taskSearch = p.getByRole("textbox", { name: "搜索标题或番号" });
   await taskSearch.fill("分页样片");
   await p.getByText("共 53 项").waitFor();
-  assert.equal(await p.locator("article").count(), 24);
+  assert.equal(await p.locator(".task-table tbody tr").count(), 24);
   await p.getByText("PAGE-053", { exact: true }).waitFor();
   await click("下一页");
   await p.getByText("PAGE-029", { exact: true }).waitFor();
-  assert.equal(await p.locator("article").count(), 24);
+  assert.equal(await p.locator(".task-table tbody tr").count(), 24);
   await p.getByRole("spinbutton", { name: "跳转页码" }).fill("3");
   await p.getByRole("spinbutton", { name: "跳转页码" }).press("Enter");
   await p.getByText("PAGE-001", { exact: true }).waitFor();
-  assert.equal(await p.locator("article").count(), 5);
+  assert.equal(await p.locator(".task-table tbody tr").count(), 5);
   assert(await p.getByRole("button", { name: "下一页" }).isDisabled());
   await click("上一页");
   await p.getByText("PAGE-029", { exact: true }).waitFor();
   await p.getByRole("combobox", { name: "每页数量" }).selectOption("12");
   await p.getByText("PAGE-053", { exact: true }).waitFor();
-  assert.equal(await p.locator("article").count(), 12);
+  assert.equal(await p.locator(".task-table tbody tr").count(), 12);
   await checkLayout("paged-tasks");
   await taskSearch.fill("途中记录");
   await p.getByText("共 1 项").waitFor();
@@ -929,12 +936,12 @@ try {
   assert.equal(await librarySearch.inputValue(), "");
   await librarySearch.fill("分页样片");
   await p.getByText("共 53 项").waitFor();
-  assert.equal(await p.locator(".gridbox button").count(), 24);
+  assert.equal(await p.locator(".gridbox .open-movie").count(), 24);
   await click("下一页");
   await p.getByText("分页样片 29", { exact: true }).waitFor();
   await click("下一页");
   await p.getByText("2 个版本").waitFor();
-  assert.equal(await p.locator(".gridbox button").count(), 5);
+  assert.equal(await p.locator(".gridbox .open-movie").count(), 5);
   await click("下载任务");
   assert.equal((await taskSearch.inputValue()).trim(), "渡口 alpha%_");
   await p.getByText("PAGE-002", { exact: true }).waitFor();
@@ -945,7 +952,7 @@ try {
   assert.equal(await p.locator(".versions button").count(), 2);
   await p.goBack();
   await p.getByText("2 个版本").waitFor();
-  assert.equal(await p.locator(".gridbox button").count(), 5);
+  assert.equal(await p.locator(".gridbox .open-movie").count(), 5);
   await click("清空搜索");
   await p.getByText("共 54 项").waitFor();
   await checkLayout("paged-library");
@@ -961,34 +968,58 @@ try {
     .filter({ hasText: "下载任务" })
     .waitFor();
   const batchDb = new DatabaseSync(join(cwd, "library/avd.db"));
+  batchDb.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE");
   const queue = batchDb.prepare(
-    "insert into jobs(id,status,site,url,meta) values(?,'queued','Jable','',?)",
+    "insert into jobs(id,status,site,url,meta) values(?,'failed','Jable','',?)",
   );
   for (let i = 0; i < 60; i++) {
     const code = "BATCH-" + i;
-    queue.run(code, JSON.stringify({ code, hint: "censored", title: "批量样片" }));
+    queue.run(
+      code,
+      JSON.stringify({ code, hint: "censored", kind: "M", title: "批量样片" }),
+    );
   }
+  batchDb.exec("COMMIT");
   batchDb.close();
   await taskSearch.fill("批量样片");
   await p.getByText("BATCH-59", { exact: true }).waitFor();
-  await click("批量取消");
+  const stateFilter = p.getByLabel("任务状态");
+  await stateFilter.selectOption("failed");
+  await p.getByLabel("任务站点").selectOption("GetAV");
+  await p.getByText("没有符合条件的任务").waitFor();
+  await p.getByLabel("任务站点").selectOption("Jable");
+  await p.getByLabel("任务版本").selectOption("A");
+  await p.getByText("没有符合条件的任务").waitFor();
+  await p.getByLabel("任务版本").selectOption("M");
+  await p.getByText("共 60 项").waitFor();
   await p.getByLabel("选择 BATCH-59", { exact: true }).check();
-  await click("取消所选（1）");
-  await p.getByText("已取消 1 个任务，跳过 0 个").waitFor();
-  await p.locator("#batch-limit").fill("30");
-  await click("按数量取消");
-  await p.getByText("已取消 30 个任务，跳过 0 个").waitFor();
-  const checkBatch = new DatabaseSync(join(cwd, "library/avd.db"));
-  assert.equal(
-    checkBatch
-      .prepare(
-        "select count(*) as n from jobs where status='cancelled' and id like 'BATCH-%'",
-      )
-      .get().n,
-    31,
-  );
-  checkBatch.close();
+  await click("批量屏蔽");
+  await click("预览影响");
+  await click("确认屏蔽");
+  await p.getByText("共 59 项").waitFor();
+  await click("屏蔽管理");
+  await click("解除屏蔽");
+  await p.getByText("暂无屏蔽规则").waitFor();
+  await click("关闭");
+  await p.getByLabel("全选本页").check();
+  await click("批量删除");
+  await click("预览影响");
+  await click("确认删除");
+  await p.getByText("共 35 项").waitFor();
+  await p.getByLabel("全选本页").check();
+  await click("批量重试");
+  await p.getByText("已重试 24 个任务，跳过 0 个").waitFor();
+  await click("媒体库");
+  await p.getByRole("button", { name: "屏蔽 PAGE-053", exact: true }).click();
+  await p.getByLabel("屏蔽条件").selectOption("actors");
+  await p.getByRole("dialog").getByRole("button", { name: "示例演员" }).click();
+  await click("预览影响");
+  await p.getByText(/将清理 53 条任务/).waitFor();
+  await click("关闭");
   console.log("E2E PASS");
+} catch (error) {
+  console.error(error);
+  throw error;
 } finally {
   for (const proxy of probes) proxy.close();
   server.kill();

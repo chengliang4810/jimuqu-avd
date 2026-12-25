@@ -1,3 +1,4 @@
+mod exclusions;
 mod version;
 use version::{Policy, Version};
 mod auth;
@@ -100,7 +101,7 @@ struct App {
     running: std::collections::HashMap<String, ActiveJob>,
 }
 struct ActiveJob {
-    task: tokio::task::AbortHandle,
+    task: tokio::task::JoinHandle<()>,
     progress: sites::Progress,
 }
 type Shared = Arc<Mutex<App>>;
@@ -113,6 +114,10 @@ impl App {
         let (raw, site, url) = sites::identify(url)?;
         let code = version::standard(&raw);
         let manual = subscription.is_empty();
+        if exclusions::excluded(&self.db, &json!({"code":code,"title":title}))? {
+            ensure!(!manual, "该影片已屏蔽，请先解除屏蔽");
+            return Ok(0);
+        }
         let hint = if site == "GetAV" && manual {
             if reqwest::Url::parse(&url)?
                 .query_pairs()
@@ -303,8 +308,24 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
     let id = v.as_str().unwrap_or_default();
     match op {
         "movie" => return list::versions(&app.db, id),
-        "queue-preview" => return list::queue_preview(&app.db, &v),
-        "cancel-batch" => return list::cancel_batch(&app.db, &v),
+        "rules" | "unblock" | "cleanup-preview" | "cleanup" => {
+            return exclusions::action(&mut app, op, v).await;
+        }
+        "lookup" => {
+            let (url,hint):(String,String)=app.db.query_row("select url,coalesce(json_extract(meta,'$.hint'),'raw') from jobs where id=? and status!='removed'",[id],|r| Ok((r.get(0)?,r.get(1)?)))?;
+            let client = app.net.client.clone();
+            let config = app.c.clone();
+            drop(app);
+            let mut detail = sites::detail(&client, &url, &hint)
+                .await
+                .map_err(|e| anyhow::anyhow!(network::error_message(e)))?;
+            let info = detail.prepare(&client, &config).await;
+            let app = a.lock().await;
+            app.db.execute("update jobs set meta=json_patch(meta,?1) where id=?2 and status not in ('done','removed','running')",params![info.to_string(),id])?;
+            return Ok(info);
+        }
+        "choices" => return exclusions::choices(&app.db, id),
+        "retry-batch" => return list::batch(&app.db, &v),
         "refresh" => {
             ensure!(!app.net.offline, "请先检查网络设置");
             let (url, meta) = app.db.query_row(
@@ -315,17 +336,18 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
             let client = app.net.client.clone();
             let config = app.c.clone();
             drop(app);
-            let next = sites::refresh(&client, &config, &url, &meta)
+            let (next, artwork) = sites::refresh(&client, &config, &url, &meta)
                 .await
                 .map_err(|e| anyhow::anyhow!(network::error_message(e)))?;
             let app = a.lock().await;
             ensure!(
                 app.db.execute(
-                    "update jobs set meta=? where id=? and status='done'",
+                    "update jobs set meta=case when json_extract(meta,'$.task_hidden')=1 then json_set(?1,'$.task_hidden',1) else ?1 end where id=?2 and status='done' ",
                     params![next.to_string(), id]
                 )? == 1,
                 "影片已移出媒体库"
             );
+            return Ok(json!({"artwork":artwork}));
         }
         "scan" => {
             ensure!(app.c.jable || app.c.getav, "请先在站点订阅中启用分类");
@@ -336,10 +358,10 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
         "add" => {
             ensure!(app.add(id.trim(), "", "")? == 1, "任务已存在")
         }
-        "pause" | "retry" | "cancel" => {
+        "pause" | "retry" => {
             let status = match op {
                 "pause" => "paused",
-                "cancel" => "cancelled",
+
                 _ => "queued",
             };
             let progress = app
@@ -453,13 +475,18 @@ async fn worker(a: Shared) -> Result<()> {
                     if let Some(path) = &c.directory {
                         storage::check(path).await?;
                     }
-                    let detail = sites::detail(&client, &url, &hint).await?;
-                    state.lock().await.db.execute(
-                        "update jobs set meta=json_set(meta,
-                           '$.title',coalesce(nullif(?1,''),json_extract(meta,'$.title')),
-                           '$.resolution',nullif(?2,'')) where id=?3 and status='running'",
-                        params![detail.title(), detail.resolution(), id],
-                    )?;
+                    let mut detail = sites::detail(&client, &url, &hint).await?;
+                    let info=detail.prepare(&client,&c).await;
+                    {
+                        let app=state.lock().await;
+                        if exclusions::excluded(&app.db,&info)? {
+                            exclusions::parts(&info)?;
+                            exclusions::remember(&app.db,&info)?;
+                            app.db.execute("delete from jobs where id=?",[&id])?;
+                            return Ok(None)
+                        }
+                        app.db.execute("update jobs set meta=json_patch(meta,?1) where id=?2 and status='running'",params![info.to_string(),id])?;
+                    }
                     sites::download(&client, &proxy, &c, detail, &saved, &updates).await
                 }
                 .await;
@@ -493,19 +520,15 @@ async fn worker(a: Shared) -> Result<()> {
                     app.log(e.to_string())
                 }
             });
-            app.running.insert(
-                key,
-                ActiveJob {
-                    task: h.abort_handle(),
-                    progress,
-                },
-            );
+            app.running.insert(key, ActiveJob { task: h, progress });
         }
     }
 }
 fn open_database(path: &std::path::Path) -> Result<Connection> {
     let db = Connection::open(path)?;
-    db.execute_batch("create table if not exists settings(id integer primary key,value text);
+    db.execute_batch("create table if not exists exclusion_hits(code text,kind text,value text collate nocase,primary key(code,kind,value));
+ create table if not exists exclusions(kind text,value text collate nocase,unique(kind,value));
+ create table if not exists settings(id integer primary key,value text);
  create table if not exists jobs(id text primary key,site text,url text,status text,meta text default '{}',error text default '',attempts integer default 0,finished integer default 0);
  create index if not exists movie_file on jobs(json_extract(meta,'$.file')) where status='done';
  create index if not exists job_queue on jobs(status,json_extract(meta,'$.code'));

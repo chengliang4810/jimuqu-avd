@@ -57,7 +57,7 @@ export function useWatch(tab) {
   return { code, id, open, leave };
 }
 
-export function WatchPage({ watch, fromTasks, post, filter, notify }) {
+export function WatchPage({ block, watch, fromTasks, post, filter, notify }) {
   const { code, id } = watch;
   const [versions, setVersions] = useState([]);
   const [error, setError] = useState("");
@@ -83,9 +83,13 @@ export function WatchPage({ watch, fromTasks, post, filter, notify }) {
   async function reload() {
     setUpdating(true);
     try {
-      await post("refresh", current.id);
+      const { artwork } = await (await post("refresh", current.id)).json();
       setVersions(await (await post("movie", code)).json());
-      notify("影片资料和 NFO 已更新");
+      notify(
+        artwork
+          ? "影片资料、NFO、封面和背景图已更新"
+          : "影片资料和 NFO 已更新，未获取到可用封面，原图未改动",
+      );
     } catch (e) {
       notify(e.message);
     } finally {
@@ -101,15 +105,25 @@ export function WatchPage({ watch, fromTasks, post, filter, notify }) {
           {fromTasks ? "返回下载任务" : "返回媒体库"}
         </Button>
         <h1>{code}</h1>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={reload}
-          disabled={!current || updating}
-        >
-          <RefreshCw className={updating ? "animate-spin" : ""} />
-          {updating ? "刷新中" : "刷新资料"}
-        </Button>
+        <div className="watch-tools">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!current || updating}
+            onClick={() => block(current)}
+          >
+            屏蔽
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={reload}
+            disabled={!current || updating}
+          >
+            <RefreshCw className={updating ? "animate-spin" : ""} />
+            {updating ? "刷新中" : "刷新资料"}
+          </Button>
+        </div>
       </header>
       {current ? (
         <Movie

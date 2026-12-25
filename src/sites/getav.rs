@@ -22,6 +22,9 @@ fn text<'a>(item: &'a Value, key: &str) -> &'a str {
 }
 
 fn read_metadata(item: &Value, base: &Url, m: &mut Movie) {
+    for key in ["poster", "cover", "localCover"] {
+        artwork::candidate(m, base, text(item, key));
+    }
     let title = text(item, "title");
     if !title.is_empty() {
         m.title = title.to_owned();

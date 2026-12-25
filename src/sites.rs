@@ -4,6 +4,7 @@ use reqwest::{Client, RequestBuilder, Url, header};
 use scraper::{Html, Selector};
 use std::collections::HashSet;
 use tokio::process::Command;
+mod artwork;
 mod getav;
 mod hls;
 mod media;
@@ -234,7 +235,7 @@ struct Movie {
     actor_slots: Vec<usize>,
     stills: Vec<stills::Still>,
     #[serde(skip)]
-    cover: String,
+    covers: Vec<(String, String)>,
     #[serde(skip)]
     portraits: Vec<(String, String)>,
 }
@@ -331,15 +332,15 @@ fn parse(html: &str, url: &str, m: &mut Movie) {
     if !valid_plot(&m.plot, &m.title) {
         m.plot.clear()
     }
-    let cover = [
-        attr("a.bigImage", "href"),
-        attr("meta[property='og:image']", "content"),
-        attr("video", "poster"),
-    ]
-    .into_iter()
-    .find(|s| !s.is_empty());
-    if let Some(s) = cover {
-        m.cover = absolute(s)
+    let social = attr("meta[property='og:image']", "content");
+    // GetAV 的通用分享图可能是站点 Logo，只有路径含当前番号时才采用。
+    if !matches!(base.host_str(), Some("getav.co" | "getav.net"))
+        || identify(url).is_ok_and(|(code, _, _)| social.to_ascii_uppercase().contains(&code))
+    {
+        artwork::candidate(m, &base, &social);
+    }
+    for s in [attr("video", "poster"), attr("a.bigImage", "href")] {
+        artwork::candidate(m, &base, &s);
     }
     if let Some(d) = Regex::new(
         r"(?:上市於|發行日期|发行日期|datePublished|发布日期)[^\d]{0,40}(\d{4}-\d\d-\d\d)",
@@ -458,6 +459,8 @@ fn nfo(m: &Movie, dir: &str, target: &std::path::Path) -> String {
     for tag in [
         Some(&m.version.label),
         Some(&m.version.code),
+        Some(&m.version.source),
+        Some(&m.version.resolution),
         m.series.as_ref(),
     ]
     .into_iter()
@@ -503,6 +506,9 @@ async fn image(client: &Client, url: &str, path: &str, referer: &str) -> Result<
             || bytes.starts_with(b"\x89PNG"),
         "图片无效"
     );
+    if path.ends_with("/fanart.jpg") {
+        ensure!(!artwork::placeholder(&bytes), "站点默认占位图");
+    }
     let tmp = format!("{path}.tmp");
     fs::write(&tmp, bytes)?;
     let res = Command::new("ffmpeg")
@@ -532,17 +538,17 @@ struct Source<'a> {
 }
 
 pub struct Detail {
+    extra: (String, Vec<stills::Sample>),
     movie: Movie,
     url: String,
     html: String,
     public_stream: Result<Option<String>>,
 }
 impl Detail {
-    pub fn title(&self) -> &str {
-        &self.movie.title
-    }
-    pub fn resolution(&self) -> &str {
-        &self.movie.version.resolution
+    pub async fn prepare(&mut self, client: &Client, c: &Config) -> Value {
+        self.extra = metadata::supplement(client, c, &mut self.movie).await;
+        let m = &self.movie;
+        json!({"title":m.title,"code":m.version.code,"kind":m.version.kind,"label":m.version.label,"edition":m.version.edition,"resolution":m.version.resolution,"actors":m.actors,"studio":m.studio,"series":m.series,"genres":m.genres})
     }
 }
 
@@ -579,6 +585,7 @@ impl Source<'_> {
             ..Version::detect(raw, site, hint, &movie.title, &movie.genres)
         };
         Ok(Detail {
+            extra: Default::default(),
             movie,
             url: url.to_owned(),
             html: detail.html,
@@ -617,18 +624,18 @@ pub async fn download(
         .ok_or_else(|| anyhow::anyhow!("详情页未提供公开视频地址"))?;
 
     if c.policy == Policy::Preferred
-        && saved
-            .iter()
-            .any(|(_, v)| v.file == m.version.file && m.version.higher_quality(v) && v.available())
+        && saved.iter().any(|(_, v)| {
+            v.edition == m.version.edition && m.version.higher_quality(v) && v.available()
+        })
     {
         // 保留已入库文件，高画质副本使用独立目录。
         m.version
-            .file
+            .edition
             .push_str(&format!("~{}", m.version.resolution));
     }
     if saved
         .iter()
-        .any(|(_, v)| (v.file == m.version.file || v.beats(&m.version, c)) && v.available())
+        .any(|(_, v)| (v.edition == m.version.edition || v.beats(&m.version, c)) && v.available())
     {
         return Ok(None);
     }
@@ -642,8 +649,8 @@ pub async fn download(
         "M" => m.add_genre("有码"),
         _ => {}
     }
-    let original = m.cover.clone();
-    let (extra_url, gallery) = metadata::supplement(client, c, &mut m).await;
+    let (extra_url, gallery) = detail.extra;
+    m.version.choose_file(saved);
     let id = m.version.file.as_str();
     m.version.directory.clone_from(&c.directory);
     let target = storage::movie(c.directory.as_deref(), id)?;
@@ -651,32 +658,7 @@ pub async fn download(
     let work = storage::workspace()?;
     let dir = work.path().to_string_lossy().into_owned();
     fs::create_dir_all(format!("{dir}/actors"))?;
-    let fanart = format!("{dir}/fanart.jpg");
-    let mut found = false;
-    if !m.cover.is_empty() {
-        let referer = if original == m.cover { url } else { &extra_url };
-        found = image(client, &m.cover, &fanart, referer).await.is_ok()
-    }
-    if !found && !original.is_empty() && original != m.cover {
-        found = image(client, &original, &fanart, url).await.is_ok()
-    }
-    if found {
-        let _ = Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-y",
-                "-i",
-                &format!("{dir}/fanart.jpg"),
-                "-vf",
-                "crop=min(iw\\,ih*2/3):min(ih\\,iw*3/2):iw-ow:0",
-                &format!("{dir}/poster.jpg"),
-            ])
-            .kill_on_drop(true)
-            .status()
-            .await;
-    }
+    artwork::update(client, c, &m, &dir).await?;
     metadata::portraits(client, c, &m, &dir).await;
     let video = format!("{dir}/{id}.mp4");
     let direct = Url::parse(stream)?
@@ -692,7 +674,7 @@ pub async fn download(
             && let Some(vod) = hls::Vod::load(client, stream, url).await?
         {
             // 工作目录随任务结束清理，分片目录按版本固定，暂停或失败后可以续传。
-            let cache = format!("{}/{id}", storage::TEMP);
+            let cache = format!("{}/{}", storage::TEMP, m.version.edition);
             return Ok::<_, anyhow::Error>(Some(
                 vod.cache(client, url, &cache, c.retries, progress).await?,
             ));
@@ -1052,7 +1034,7 @@ mod tests {
         assert_eq!(transfer["bytes"], original.len());
         assert_eq!(transfer["bytes_per_second"], 0);
         assert!(transfer["remaining_seconds"].is_null());
-        let file = format!("{id}-M-C");
+        let file = id.clone();
         assert_eq!(movie["file"], file);
         assert_eq!(movie["plot"], "");
         assert_eq!(movie["duration"], 2);
@@ -1075,7 +1057,7 @@ mod tests {
         fs::create_dir(&selected)?;
         let id = format!("TEST-{}", Uuid::new_v4());
         let version = Version::detect(&id, "Jable", "jable", "", &[]);
-        let parts = std::path::Path::new(storage::TEMP).join(format!("{}.parts", version.file));
+        let parts = std::path::Path::new(storage::TEMP).join(format!("{}.parts", version.edition));
         let first = || -> Result<_> {
             let folder = fs::read_dir(&parts)?.next().unwrap()?.path();
             Ok(fs::read(folder.join("0.ts"))?)
@@ -1110,6 +1092,7 @@ mod tests {
             ..Default::default()
         };
         let detail = Detail {
+            extra: Default::default(),
             movie: Movie {
                 version,
                 ..Default::default()
@@ -1295,7 +1278,8 @@ mod tests {
         }
         let version: Version = serde_json::from_value(movie)?;
         assert_eq!(version.code, id);
-        assert_eq!(version.file, format!("{id}-U-C"));
+        assert_eq!(version.file, id);
+        assert_eq!(version.edition, format!("{id}-U-C"));
         let other = format!("{id}-U-C");
         let saved = vec![("getav".into(), version)];
         assert!(
@@ -1345,7 +1329,6 @@ mod tests {
         assert_eq!(second["label"], "有码 · 中文字幕");
         fs::remove_dir_all(format!("library/videos/{raw}"))?;
         let base_code = id.clone();
-        let id = other;
         server.abort();
         assert_eq!(fs::read_dir(&selected)?.count(), 1);
         let dir = selected.join(&id);
@@ -1353,6 +1336,8 @@ mod tests {
         assert!(nfo.contains(&format!("<tag>{base_code}</tag>")));
         assert!(!nfo.contains("<uniqueid"));
         assert!(nfo.contains("<tag>无码流出 · 中文字幕</tag>"));
+        assert!(nfo.contains("<tag>GetAV</tag>"));
+        assert!(nfo.contains("<tag>240p</tag>"));
         for expected in [
             "<title>A &amp; B</title>",
             "<plot>一段 &amp; 简介</plot>",

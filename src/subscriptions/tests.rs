@@ -262,3 +262,66 @@ async fn settings_change_discards_in_flight_catalog() -> Result<()> {
     assert_eq!(count(&state.lock().await.db), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn confirmed_cleanup_and_actor_exclusion() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("state.db");
+    let mut a = app(&path)?;
+    let code = format!("QA-{}", Uuid::new_v4());
+    let dir = tmp.path().join(&code);
+    fs::create_dir_all(dir.join("actors"))?;
+    for file in [
+        format!("{code}.mp4"),
+        format!("{code}.nfo"),
+        "actors/0.jpg".into(),
+        "note.txt".into(),
+    ] {
+        fs::write(dir.join(file), b"test")?;
+    }
+    let key = format!("{code}-M-C");
+    let cache = Path::new(storage::TEMP).join(format!("{key}.parts/1234567890abcdef"));
+    fs::create_dir_all(&cache)?;
+    fs::write(cache.join("0.ts"), b"test")?;
+    let m = json!({"code":code,"actors":["Test Actor"],"file":code,"bytes":4,"kind":"M","sub":"C","label":"test","directory":tmp.path(),"edition":key});
+    a.db.execute(
+        "insert into jobs(id,site,status,meta) values('x','Jable','done',?)",
+        [m.to_string()],
+    )?;
+    let rule = json!({"kind":"actors","value":"test actor"});
+    let mut v = json!({"ids":[],"rules":[rule]});
+    assert!(
+        exclusions::action(&mut a, "cleanup", v.clone())
+            .await
+            .is_err()
+    );
+    assert!(cache.join("0.ts").exists());
+    v["confirmed"] = exclusions::action(&mut a, "cleanup-preview", v.clone()).await?;
+    assert_eq!(exclusions::action(&mut a, "cleanup", v).await?, 1);
+    assert!(
+        !cache.exists()
+            && !dir.join(format!("{code}.mp4")).exists()
+            && dir.join("note.txt").exists()
+    );
+    drop(a);
+    let mut a = app(&path)?;
+    assert!(exclusions::excluded(&a.db, &json!({"code":code}))?);
+    assert!(exclusions::excluded(
+        &a.db,
+        &json!({"actors":["Test Actor"]})
+    )?);
+    assert!(!exclusions::excluded(
+        &a.db,
+        &json!({"actors":["Test Actor B"]})
+    )?);
+    exclusions::action(&mut a, "unblock", rule).await?;
+    assert!(!exclusions::excluded(&a.db, &m)?);
+    let link = "https://jable.tv/videos/qa-123/";
+    assert_eq!(a.add(link, "jable", "")?, 1);
+    let id: String = a.db.query_row("select id from jobs", [], |r| r.get(0))?;
+    let mut v = json!({"ids":[id],"rules":[]});
+    v["confirmed"] = exclusions::action(&mut a, "cleanup-preview", v.clone()).await?;
+    assert_eq!(exclusions::action(&mut a, "cleanup", v).await?, 1);
+    assert_eq!(a.add(link, "jable", "")?, 1);
+    Ok(())
+}

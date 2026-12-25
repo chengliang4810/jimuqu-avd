@@ -36,7 +36,7 @@ fn number(photo: &stills::Still) -> &str {
     photo.file.split('.').next().unwrap_or_default()
 }
 
-pub async fn refresh(client: &Client, c: &Config, url: &str, saved: &str) -> Result<Value> {
+pub async fn refresh(client: &Client, c: &Config, url: &str, saved: &str) -> Result<(Value, bool)> {
     let old: Movie = serde_json::from_str(saved)?;
     let (raw, site, _) = identify(url)?;
     ensure!(
@@ -93,6 +93,7 @@ pub async fn refresh(client: &Client, c: &Config, url: &str, saved: &str) -> Res
     }
     // 资料刷新仅更新图片和 NFO，在成片所在卷内完成文件替换。
     let temp = tempfile::tempdir_in(&dir)?;
+    let updated = artwork::update(client, c, &m, &dir).await?;
     portraits(client, c, &m, &dir).await;
     if !samples.is_empty() {
         let staging = temp.path().to_string_lossy();
@@ -104,7 +105,7 @@ pub async fn refresh(client: &Client, c: &Config, url: &str, saved: &str) -> Res
     let tmp = temp.path().join("metadata.tmp");
     fs::write(&tmp, nfo(&m, &dir, std::path::Path::new(&dir)))?;
     fs::rename(tmp, path)?;
-    Ok(serde_json::to_value(m)?)
+    Ok((serde_json::to_value(m)?, updated))
 }
 
 fn merge_stills(

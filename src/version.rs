@@ -28,6 +28,10 @@ pub struct Version {
     pub kind: String,
     pub sub: String,
     pub file: String,
+    #[serde(default)]
+    pub edition: String,
+    #[serde(default)]
+    pub source: String,
     pub directory: Option<String>,
     #[serde(default)]
     pub resolution: String,
@@ -136,18 +140,41 @@ impl Version {
         } else {
             format!("{name} · {subtitle}")
         };
-        let mut file = format!("{code}-{kind}-{sub}");
+        let mut edition = format!("{code}-{kind}-{sub}");
         if kind == "X" || sub == "Q" {
-            file.push_str(&format!("~{site}~{raw}"))
+            edition.push_str(&format!("~{site}~{raw}"))
         }
         Self {
+            file: code.clone(),
             code,
             kind: kind.into(),
             sub: sub.into(),
-            file,
+            edition,
+            source: site.to_owned(),
             directory: None,
             resolution: String::new(),
             label,
+        }
+    }
+    // 分片和去重使用 edition。成片路径仅在同番号已有副本时加后缀。
+    pub fn choose_file(&mut self, saved: &[(String, Version)]) {
+        let used = |name: &str| saved.iter().any(|(_, v)| v.file == name);
+        if !used(&self.code) {
+            self.file.clone_from(&self.code);
+            return;
+        }
+        let mut stem = format!("{}-{}", self.code, self.kind);
+        if self.sub != "Q" {
+            stem.push_str(&format!("-{}", self.sub));
+        }
+        if used(&stem) && !self.resolution.is_empty() {
+            stem.push_str(&format!("-{}", self.resolution));
+        }
+        self.file.clone_from(&stem);
+        let mut n = 2;
+        while used(&self.file) {
+            self.file = format!("{stem}-{n}");
+            n += 1;
         }
     }
     pub fn available(&self) -> bool {
@@ -219,6 +246,26 @@ pub fn saved(db: &Connection, code: &str) -> Result<Vec<(String, Version)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_names_keep_cache_identity_and_avoid_collisions() {
+        let mut movie = Version::detect("MIDA-039", "GetAV", "getav", "", &[]);
+        assert_eq!(movie.file, "MIDA-039");
+        assert_eq!(movie.edition, "MIDA-039-A-Q~GetAV~MIDA-039");
+        movie.resolution = "1080p".into();
+        let mut saved = vec![];
+        for name in [
+            "MIDA-039",
+            "MIDA-039-A",
+            "MIDA-039-A-1080p",
+            "MIDA-039-A-1080p-2",
+        ] {
+            movie.choose_file(&saved);
+            assert_eq!(movie.file, name);
+            assert_eq!(movie.edition, "MIDA-039-A-Q~GetAV~MIDA-039");
+            saved.push((name.to_string(), movie.clone()));
+        }
+    }
 
     #[test]
     fn preferred_ranks_edition_then_resolution() {

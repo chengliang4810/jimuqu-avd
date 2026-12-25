@@ -248,6 +248,9 @@ pub async fn media(
         return StatusCode::NOT_FOUND.into_response();
     }
     match ServeFile::new(path).try_call(req).await {
+        Ok(res) if matches!(asset.as_str(), "poster.jpg" | "fanart.jpg") => {
+            ([("cache-control", "private, no-cache")], res).into_response()
+        }
         Ok(res) => res.into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }

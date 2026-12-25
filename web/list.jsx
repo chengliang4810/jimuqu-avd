@@ -50,6 +50,11 @@ export function useList(view, revision, pageSize) {
   }
   const visible = result?.url === url && term === filter.q ? result : null;
   return {
+    site: filter.site || "",
+    kind: filter.kind || "",
+    narrow: (patch) => setFilter((old) => ({ ...old, ...patch, page: 1 })),
+    status: filter.status || "",
+    setStatus: (status) => setFilter((old) => ({ ...old, status, page: 1 })),
     query,
     setQuery,
     search,

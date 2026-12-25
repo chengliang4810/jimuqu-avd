@@ -33,6 +33,12 @@ pub struct ListQuery {
     size: u32,
     #[serde(default)]
     q: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    site: String,
+    #[serde(default)]
+    kind: String,
 }
 
 pub async fn read(Query(query): Query<ListQuery>) -> Response {
@@ -50,7 +56,7 @@ impl ListQuery {
         ensure!(q.chars().count() <= 200, "搜索内容最多 200 个字符");
         let mut db = Connection::open_with_flags(DATABASE, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let tx = db.transaction()?;
-        let (count, from) = match self.view {
+        let (count, mut from) = match self.view {
             View::Tasks if q.is_empty() => (
                 "count(*)".to_owned(),
                 "jobs where status!='removed' and ?1=''".to_owned(),
@@ -68,6 +74,37 @@ impl ListQuery {
                 ),
             ),
         };
+        if matches!(self.view, View::Tasks) {
+            from.push_str(" and coalesce(json_extract(meta,'$.task_hidden'),0)=0");
+            if !self.site.is_empty() {
+                ensure!(matches!(self.site.as_str(), "GetAV" | "Jable"), "未知站点");
+                from.push_str(&format!(" and site='{}'", self.site));
+            }
+            if !self.kind.is_empty() {
+                ensure!(
+                    matches!(self.kind.as_str(), "U" | "M" | "A" | "O" | "X"),
+                    "未知版本"
+                );
+                from.push_str(&format!(" and json_extract(meta,'$.kind')='{}'", self.kind));
+            }
+            if !self.status.is_empty() {
+                ensure!(
+                    matches!(
+                        self.status.as_str(),
+                        "running"
+                            | "queued"
+                            | "paused"
+                            | "done"
+                            | "failed"
+                            | "blocked"
+                            | "skipped"
+                            | "cancelled"
+                    ),
+                    "任务状态无效"
+                );
+                from.push_str(&format!(" and status='{}'", self.status));
+            }
+        }
         let total: u64 = tx.query_row(&format!("select {count} from {from}"), [q], |row| {
             row.get(0)
         })?;
@@ -163,55 +200,16 @@ pub fn versions(db: &Connection, code: &str) -> Result<Value> {
     Ok(Value::Array(entries))
 }
 
-pub fn queue_preview(db: &Connection, v: &Value) -> Result<Value> {
-    let q = v["q"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("缺少搜索条件"))?
-        .trim();
-    let limit = v["limit"].as_u64().unwrap_or(0);
-    ensure!(
-        q.chars().count() <= 200 && (1..=5000).contains(&limit),
-        "请输入 1 到 5000 的整数"
-    );
-    let mut stmt = db.prepare(&format!("select id from jobs where status='queued' and (?1='' or instr({TITLE},lower(?1))) order by rowid desc limit ?2"))?;
-    let ids = stmt
-        .query_map(params![q, limit], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!(ids))
-}
-
-pub fn cancel_batch(db: &Connection, ids: &Value) -> Result<Value> {
+pub fn batch(db: &Connection, ids: &Value) -> Result<Value> {
     ensure!(
         ids.as_array()
             .is_some_and(|a| (1..=5000).contains(&a.len()) && a.iter().all(Value::is_string)),
         "无效的任务列表"
     );
-    // Only cancel rows from the confirmed preview that are still queued.
+    let sql = "update jobs set status='queued',attempts=0,error='' where status in ('failed','blocked','paused','cancelled','skipped')";
     let count = db.execute(
-        "update jobs set status='cancelled',attempts=0,error='',meta=json_remove(meta,'$.progress')
-        where status='queued' and id in (select value from json_each(?))",
+        &format!("{sql} and id in (select value from json_each(?))"),
         [ids.to_string()],
     )?;
     Ok(json!(count))
-}
-
-#[test]
-fn batch_cancel_preserves_started_and_new_jobs() -> Result<()> {
-    let db = Connection::open_in_memory()?;
-    db.execute_batch("create table jobs(id text primary key,status text default 'queued',attempts integer,error text,meta text default '{}');
-        insert into jobs(id) values('a'),('b'),('c'),('d');
-        update jobs set meta=json_object('title','Test%_') where id!='d';")?;
-    let ids = queue_preview(&db, &json!({"q":"test%_","limit":2}))?;
-    assert_eq!(ids, json!(["c", "b"]));
-    db.execute_batch(
-        "update jobs set status='running' where id='b'; insert into jobs(id) values('e');",
-    )?;
-    assert_eq!(cancel_batch(&db, &ids)?, 1);
-    assert_eq!(cancel_batch(&db, &ids)?, 0);
-    assert_eq!(
-        queue_preview(&db, &json!({"q":"","limit":5000}))?,
-        json!(["e", "d", "a"])
-    );
-    assert!(cancel_batch(&db, &json!([])).is_err());
-    Ok(())
 }
