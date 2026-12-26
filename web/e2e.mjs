@@ -157,8 +157,18 @@ try {
   browser = await chromium.launch(options);
   const p = await browser.newPage({ viewport: { width: 1366, height: 768 } });
   p.setDefaultTimeout(6000);
-  p.on("pageerror", (e) => console.error(e));
+  const pageErrors = [];
+  p.on("pageerror", (e) => {
+    pageErrors.push(e.message);
+    console.error(e);
+  });
+  await p.route("**/api/state", (route) =>
+    route.fulfill({ status: 503, body: "offline" }),
+  );
   await p.goto(url);
+  await p.getByText("暂时无法连接 AVD").waitFor();
+  await p.unroute("**/api/state");
+  await p.getByRole("button", { name: "重新连接" }).click();
   assert.equal(
     (await p.request.get(url + "/media/TEST-01/TEST-01.mp4")).status(),
     401,
@@ -172,6 +182,16 @@ try {
     ).status(),
     401,
   );
+  await p.getByRole("button", { name: "显示密码" }).click();
+  assert.equal(
+    await p.locator("input[name=pass]").getAttribute("type"),
+    "text",
+  );
+  await p.getByRole("button", { name: "隐藏密码" }).click();
+  assert.equal(
+    await p.locator("input[name=pass]").getAttribute("type"),
+    "password",
+  );
   await p.locator("input[name=pass]").fill(password);
   const click = (name) => (
     console.log(name),
@@ -179,7 +199,7 @@ try {
   );
   async function checkLayout(name) {
     for (const width of [
-      320, 390, 768, 900, 901, 1024, 1440, 1920, 2560, 1366,
+      320, 360, 390, 768, 820, 900, 901, 1024, 1280, 1440, 1920, 2560, 1366,
     ]) {
       await p.setViewportSize({ width, height: 768 });
       const bounds = await p.evaluate(() => {
@@ -194,6 +214,28 @@ try {
         const body = rect("main > :nth-child(2)");
         return {
           overflow: document.documentElement.scrollWidth - end,
+          clipped: [
+            ...document.querySelectorAll(
+              ".task-scroll,.pagination,.task-toolbar,.row-actions,.gridbox,.playback-bar",
+            ),
+          ]
+            .filter((n) => n.scrollWidth > n.clientWidth + 1)
+            .map((n) => n.className),
+          controls: [
+            ...document.querySelectorAll(
+              ".page-buttons button,.row-actions button,.task-toolbar button",
+            ),
+          ]
+            .filter((n) => {
+              const r = n.getBoundingClientRect();
+              return (
+                r.width > 0 &&
+                (r.left < 0 ||
+                  r.right > end + 1 ||
+                  (end <= 900 && (r.width < 43.9 || r.height < 43.9)))
+              );
+            })
+            .map((n) => n.getAttribute("aria-label") || n.textContent),
           signOutPlaced:
             sidebar.bottom <= rect("main").top
               ? signOut.left >= logo.right && signOut.top < logo.bottom
@@ -204,6 +246,8 @@ try {
         };
       });
       const report = JSON.stringify({ name, width, ...bounds });
+      assert.deepEqual(bounds.clipped, [], report);
+      assert.deepEqual(bounds.controls, [], report);
       assert(bounds.overflow <= 0, report);
       assert(bounds.signOutPlaced, report);
       assert(Math.abs(bounds.center) < 1, report);
@@ -217,6 +261,52 @@ try {
     }
   }
   await click("进入");
+  const bodyColor = () =>
+    p.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  await click("浅色");
+  const light = await bodyColor();
+  await click("深色");
+  const dark = await bodyColor();
+  assert.notEqual(dark, light);
+  await p.reload();
+  await p.locator("aside").waitFor();
+  assert.equal(await bodyColor(), dark);
+  await p.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await click("跟随系统");
+  assert.equal(await bodyColor(), dark);
+  await p.setViewportSize({ width: 390, height: 844 });
+  await click("更多");
+  await click("网络代理");
+  await click("外部代理");
+  await p.locator("form.panel input").fill("http://127.0.0.1:9999");
+  await click("站点订阅");
+  const draft = p.getByLabel("每站每轮页数");
+  await draft.fill("7");
+  await p.route("**/api/state", (route) =>
+    route.fulfill({ status: 503, body: "offline" }),
+  );
+  await p.evaluate(() => window.dispatchEvent(new Event("online")));
+  await p.getByText(/服务连接中断/).waitFor();
+  await p.unroute("**/api/state");
+  await p.evaluate(() => window.dispatchEvent(new Event("online")));
+  await p.getByText(/服务连接中断/).waitFor({ state: "hidden" });
+  assert.equal(await draft.inputValue(), "7");
+  await click("撤销本页更改");
+  assert.equal(await draft.inputValue(), "2");
+  await click("更多");
+  await click("网络代理");
+  assert.equal(
+    await p.locator("form.panel input").inputValue(),
+    "http://127.0.0.1:9999",
+  );
+  await click("撤销本页更改");
+  assert.equal(await p.locator("form.panel input").count(), 0);
+  await p.emulateMedia({
+    colorScheme: "light",
+    reducedMotion: "no-preference",
+  });
+  assert.equal(await bodyColor(), light);
+  await p.setViewportSize({ width: 1366, height: 768 });
   await click("运行日志");
   await p.getByText("暂无运行记录").waitFor();
   await click("下载设置");
@@ -497,6 +587,8 @@ try {
     const directory = kind === "U" ? selected : null;
     const folder = join(directory ?? root, file);
     mkdirSync(folder);
+    mkdirSync(join(folder, "actors"));
+    cpSync(join(dir, "02.jpg"), join(folder, "actors/7.jpg"));
     mkdirSync(join(folder, "stills"));
     const stills = ["01.jpg", "02.jpg"].map((name, i) => {
       cpSync(join(dir, name), join(folder, "stills", name));
@@ -518,6 +610,7 @@ try {
         bytes: 102400,
         title: "播放检测",
         actors: ["演员甲", "演员乙"],
+        actor_slots: [7, 3],
         genres: ["剧情", "纪录片", label],
         plot: "测试片的独立介绍。",
         date: "2026-01-02",
@@ -657,6 +750,51 @@ try {
     404,
   );
   await p.getByText("测试片的独立介绍。").waitFor();
+  await p.waitForFunction(
+    () =>
+      document.querySelector('.portrait img[src$="actors/7.jpg"]')
+        ?.naturalWidth > 0,
+  );
+  await p
+    .locator('.portrait img[src$="actors/3.jpg"][hidden]')
+    .waitFor({ state: "attached" });
+  const remember = p.getByRole("switch", { name: "在本机记住播放进度" });
+  assert.equal(await remember.isChecked(), false);
+  assert.equal(
+    await p.evaluate(() => localStorage.getItem("avd.playback")),
+    null,
+  );
+  await p.locator("video").evaluate((v) => {
+    v.pause();
+    v.currentTime = 1.5;
+  });
+  await p.getByLabel("播放速度").selectOption("1.5");
+  assert.equal(await p.locator("video").evaluate((v) => v.playbackRate), 1.5);
+  await click("后退 10 秒");
+  assert.equal(await p.locator("video").evaluate((v) => v.currentTime), 0);
+  await remember.click();
+  await p.locator("video").evaluate((v) => {
+    v.pause();
+    v.currentTime = 1.5;
+  });
+  await p.waitForFunction(
+    () => JSON.parse(localStorage.getItem("avd.playback"))[0]?.time === 1.5,
+  );
+  await p.reload();
+  await p.getByText(/已续播至/).waitFor();
+  await p.locator("video").evaluate((v) => v.pause());
+  assert(await p.locator("video").evaluate((v) => v.currentTime >= 1.5));
+  await p.getByText(/从头播放/).click();
+  assert.equal(await p.locator("video").evaluate((v) => v.currentTime), 0);
+  await remember.click();
+  assert.equal(
+    await p.evaluate(() => localStorage.getItem("avd.playback")),
+    null,
+  );
+  await click("查看演员 演员甲 的影片");
+  assert.equal(await p.locator(".search input").inputValue(), "演员甲");
+  await p.getByText("播放检测").click();
+  await p.getByText("测试片的独立介绍。").waitFor();
   for (const width of [320, 390, 1366]) {
     await p.setViewportSize({ width, height: 768 });
     await p.waitForFunction(
@@ -682,6 +820,30 @@ try {
     await click("查看第 1 张剧照");
     await click("下一张");
     await p.getByText("2 / 2 · 缩略图").waitFor();
+    if (width === 390) {
+      await p.locator("dialog.viewer>img").evaluate((image) => {
+        const event = (type, x) => {
+          const point = new Touch({
+            identifier: 1,
+            target: image,
+            clientX: x,
+            clientY: 210,
+          });
+          image.dispatchEvent(
+            new TouchEvent(type, {
+              bubbles: true,
+              touches: type === "touchstart" ? [point] : [],
+              changedTouches: [point],
+            }),
+          );
+        };
+        event("touchstart", 90);
+        event("touchend", 240);
+      });
+      await p.getByText("1 / 2", { exact: true }).waitFor();
+      await p.keyboard.press("ArrowRight");
+      await p.getByText("2 / 2 · 缩略图").waitFor();
+    }
     await p.keyboard.press("ArrowLeft");
     await p.waitForFunction(() =>
       document.querySelector(".viewer img").src.endsWith("/01.jpg"),
@@ -833,6 +995,16 @@ try {
   await same.waitFor();
   assert.equal(await same.textContent(), displayed.text);
   await checkLayout("logs");
+  await click("暂停更新");
+  await p.keyboard.press("/");
+  await p.waitForFunction(() =>
+    document.activeElement.matches(".search input"),
+  );
+  await p.keyboard.type("NO-SUCH-LOG");
+  await p.getByText("没有匹配的记录").waitFor();
+  await p.keyboard.press("Escape");
+  await entries.first().waitFor();
+  await click("恢复更新");
   const seed = new DatabaseSync(join(cwd, "library/avd.db"));
   seed.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE");
   const insert = seed.prepare(
@@ -841,10 +1013,11 @@ try {
   for (let i = 1; i <= 53; i++) {
     const code = "PAGE-" + String(i).padStart(3, "0");
     insert.run(
-      code,
+      i === 53 ? "independent-id" : code,
       "done",
       JSON.stringify({
         code,
+        kind: "M",
         title: "分页样片 " + i + (i === 2 ? " 渡口 Alpha%_测试" : ""),
         actors: ["示例演员"],
         genres: ["城市"],
@@ -861,6 +1034,7 @@ try {
     JSON.stringify({
       code: "PAGE-002",
       title: "同番号另一个版本",
+      kind: "A",
       label: "AI 去码",
       actors: [],
       genres: [],
@@ -890,6 +1064,22 @@ try {
   assert.equal(tail.page, 3);
   assert.equal(tail.items.length, 5);
   assert.equal(tail.total, 53);
+  assert.deepEqual(tail.counts, { done: 53 });
+  const sorted = await (
+    await pageRequest({
+      ...params,
+      view: "library",
+      sort: "code",
+      kind: "M",
+      page: 2,
+    })
+  ).json();
+  assert.equal(sorted.items[0].code, "PAGE-025");
+  assert.equal(sorted.total, 53);
+  assert.equal(
+    (await pageRequest({ ...params, sort: "invalid" })).status(),
+    400,
+  );
   assert(!("jobs" in (await current())));
   assert(!("plot" in tail.items[0]));
   await p.reload();
@@ -906,13 +1096,47 @@ try {
   await p.getByRole("spinbutton", { name: "跳转页码" }).press("Enter");
   await p.getByText("PAGE-001", { exact: true }).waitFor();
   assert.equal(await p.locator(".task-table tbody tr").count(), 5);
-  assert(await p.getByRole("button", { name: "下一页" }).isDisabled());
+  for (const name of ["下一页", "翻到下一页"])
+    assert(await p.getByRole("button", { name, exact: true }).isDisabled());
   await click("上一页");
   await p.getByText("PAGE-029", { exact: true }).waitFor();
   await p.getByRole("combobox", { name: "每页数量" }).selectOption("12");
   await p.getByText("PAGE-053", { exact: true }).waitFor();
   assert.equal(await p.locator(".task-table tbody tr").count(), 12);
   await checkLayout("paged-tasks");
+  await p.getByLabel("选择 PAGE-053", { exact: true }).check();
+  await p
+    .getByLabel("选择 PAGE-049", { exact: true })
+    .click({ modifiers: ["Shift"] });
+  await p.getByLabel("清空选择（5）").waitFor();
+  await p.setViewportSize({ width: 320, height: 720 });
+  await click("翻到下一页");
+  await p.getByText("PAGE-041", { exact: true }).waitFor();
+  await p.getByLabel("选择 PAGE-041", { exact: true }).check();
+  await p.getByLabel("清空选择（6）").waitFor();
+  await click("批量屏蔽");
+  const selection = p.locator("dialog .rule-scope");
+  await selection.waitFor();
+  assert.match(await selection.innerText(), /PAGE-053/);
+  assert.doesNotMatch(await selection.innerText(), /independent-id/);
+  await click("预览影响");
+  await p.getByText(/将清理 6 条任务/).waitFor();
+  await click("关闭");
+  await click("筛选");
+  await p.getByLabel("任务状态").selectOption("done");
+  await p.getByText("PAGE-053", { exact: true }).waitFor();
+  assert.equal(await p.locator(".task-table input:checked").count(), 0);
+  assert.equal(
+    await p.evaluate(() => document.documentElement.scrollWidth),
+    320,
+  );
+  await click("清除筛选");
+  await p.getByLabel("任务排序").selectOption("oldest");
+  await p.getByText("PAGE-001", { exact: true }).waitFor();
+  await p.getByLabel("任务排序").selectOption("");
+  await p.setViewportSize({ width: 1366, height: 768 });
+  await p.keyboard.press("Control+k");
+  assert(await taskSearch.evaluate((el) => el === document.activeElement));
   await taskSearch.fill("途中记录");
   await p.getByText("共 1 项").waitFor();
   await p.getByText("PAUSED", { exact: true }).waitFor();
@@ -931,9 +1155,25 @@ try {
   );
   await click("返回下载任务");
   await p.getByText("PAGE-002", { exact: true }).waitFor();
+  assert(
+    await p
+      .getByRole("button", { name: "播放", exact: true })
+      .evaluate((el) => el === document.activeElement),
+  );
   await click("媒体库");
   const librarySearch = p.locator(".search input");
   assert.equal(await librarySearch.inputValue(), "");
+  await click("列表视图");
+  await p.locator('.gridbox[data-view="list"]').waitFor();
+  await p.getByLabel("影片版本").selectOption("A");
+  await p.getByText("同番号另一个版本", { exact: true }).waitFor();
+  await p.getByLabel("影片站点").selectOption("GetAV");
+  await p.getByText("没有符合条件的影片").waitFor();
+  await click("清除筛选");
+  await p.getByLabel("影片排序").selectOption("code");
+  await p.getByText("分页样片 1", { exact: true }).waitFor();
+  await p.getByLabel("影片排序").selectOption("");
+  await click("海报视图");
   await librarySearch.fill("分页样片");
   await p.getByText("共 53 项").waitFor();
   assert.equal(await p.locator(".gridbox .open-movie").count(), 24);
@@ -1015,14 +1255,50 @@ try {
   await p.getByRole("dialog").getByRole("button", { name: "示例演员" }).click();
   await click("预览影响");
   await p.getByText(/将清理 53 条任务/).waitFor();
+  await p.getByText(/已知成片大小合计/).waitFor();
+  for (const [width, height] of [
+    [320, 568],
+    [390, 844],
+    [844, 390],
+    [1366, 768],
+  ]) {
+    await p.setViewportSize({ width, height });
+    const preview = p.getByRole("dialog", { name: "屏蔽影片" });
+    assert(
+      await preview.evaluate((d) => {
+        const warning = d
+          .querySelector("#cleanup-warning")
+          .getBoundingClientRect();
+        const actions = d
+          .querySelector(".cleanup-footer")
+          .getBoundingClientRect();
+        return d.scrollWidth <= d.clientWidth && actions.top >= warning.bottom;
+      }),
+    );
+    await p.screenshot({
+      path: join(tmpdir(), "avd-preview-" + width + ".png"),
+    });
+  }
+  await click("返回修改");
   await click("关闭");
+  assert.deepEqual(pageErrors, []);
   console.log("E2E PASS");
 } catch (error) {
   console.error(error);
   throw error;
 } finally {
   for (const proxy of probes) proxy.close();
-  server.kill();
+  // Windows 下需要一并结束测试服务启动的内置代理，否则临时目录仍被占用。
+  if (win && server.pid && server.exitCode === null) {
+    try {
+      execFileSync("taskkill.exe", ["/pid", String(server.pid), "/t", "/f"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } catch {
+      server.kill();
+    }
+  } else server.kill();
   await browser?.close();
   await new Promise((r) => setTimeout(r, 300));
   rmSync(cwd, { recursive: true, force: true, maxRetries: 3 });

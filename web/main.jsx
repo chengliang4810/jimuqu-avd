@@ -1,51 +1,28 @@
 import { Switch } from "./switch";
 import { Textarea } from "./textarea";
 import { Input } from "./input";
-import { Card } from "./card";
-import React, { useState, useEffect } from "react";
+import { Sidebar, Login, tabs } from "./shell";
+import { Tasks, SiteLink, status } from "./tasks";
+import { Library } from "./library";
+import { Logs } from "./logs";
+import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  Film,
-  Download,
-  Radio,
-  Telescope,
-  SlidersHorizontal,
-  ScrollText,
+  LoaderCircle,
+  WifiOff,
+  Undo2,
+  Check,
   Plus,
   RefreshCw,
-  Play,
-  LockKeyhole,
-  LogOut,
-  Clapperboard,
-  ExternalLink,
   X,
 } from "lucide-react";
 import { Button } from "./button";
-import { fileSize, quality } from "./movie";
 import { Cleanup } from "./cleanup";
 import { useWatch, WatchPage } from "./watch";
-import { ListSearch, Pagination, useList } from "./list";
+import { ListSearch, useList } from "./list";
 import { Storage } from "./storage";
 import { SiteSettings, subscriptionsChanged } from "./subscriptions";
 import "./style.css";
-const tabs = [
-  "媒体库",
-  "下载任务",
-  "站点订阅",
-  "网络代理",
-  "下载设置",
-  "运行日志",
-];
-const icons = [Film, Download, Radio, Telescope, SlidersHorizontal, ScrollText];
-const logTime = new Intl.DateTimeFormat("zh-CN", {
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  hourCycle: "h23",
-});
 const masked = "••••••";
 const modes = {
   direct: "直接连接",
@@ -85,105 +62,6 @@ function settingsFor(tab, draft, saved) {
   for (const key of keys[tab]) value[key] = draft[key];
   return value;
 }
-const status = {
-  running: "下载中",
-  queued: "等待中",
-  paused: "已暂停",
-  failed: "失败",
-  blocked: "访问受限，已停止自动重试",
-  cancelled: "已取消",
-  done: "已完成",
-  skipped: "已跳过",
-};
-function SiteLink({ href, children }) {
-  return (
-    <a
-      className="site-link"
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-      title="在新标签页打开原站，使用当前浏览器的网络设置"
-    >
-      {children}
-      <ExternalLink size={14} aria-hidden="true" />
-    </a>
-  );
-}
-function Logo() {
-  return (
-    <strong>
-      <i>
-        <Play size={18} fill="currentColor" />
-      </i>
-      AVD
-    </strong>
-  );
-}
-function remainingTime(seconds) {
-  if (seconds == null) return "估算中";
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor(seconds / 60) % 60;
-  const rest = seconds % 60;
-  if (hours) return hours + " 小时 " + minutes + " 分";
-  if (minutes) return minutes + " 分 " + rest + " 秒";
-  return rest + " 秒";
-}
-function Transfer({ progress, paused }) {
-  if (!progress?.total && !progress?.file) return null;
-  const { file, completed, total, bytes, bytes_per_second, remaining_seconds } =
-    progress;
-  const finished = total > 0 && completed === total;
-  const percent = total
-    ? Math.floor((completed / total) * 1000) / 10 + "%"
-    : "";
-  const speed = paused ? 0 : bytes_per_second / 1e6;
-  const unit = file
-    ? [fileSize(bytes), total && fileSize(total)].filter(Boolean).join(" / ")
-    : completed + " / " + total + " 分片 · " + fileSize(bytes);
-  return (
-    <section className="transfer">
-      <progress
-        aria-label={file ? "文件下载进度" : "分片下载进度"}
-        value={total ? completed : undefined}
-        max={total || 1}
-      />
-      <span>
-        {finished && !paused
-          ? file
-            ? "正在校验"
-            : "正在合并和校验"
-          : percent || "已下载"}{" "}
-        · {unit}
-      </span>
-      {!finished && (
-        <div className="rate">
-          <span title="最近 5 秒接收的平均下载速度">
-            下载速度{" "}
-            <b>
-              {speed > 0 && speed < 0.005 ? "<0.01" : speed.toFixed(2)} MB/s
-            </b>
-          </span>
-          <span
-            title={
-              file
-                ? "按剩余文件大小和最近 20 秒的下载速度估算"
-                : "按已完成分片的平均大小和最近 20 秒的下载速度估算"
-            }
-          >
-            预计剩余{" "}
-            <b>
-              {paused
-                ? "—"
-                : !total
-                  ? "大小未知"
-                  : remainingTime(remaining_seconds)}
-            </b>
-          </span>
-        </div>
-      )}
-    </section>
-  );
-}
 function AddMovie({ submit, busy }) {
   const [edition, choose] = useState(null);
   function onAddress(event) {
@@ -211,6 +89,7 @@ function AddMovie({ submit, busy }) {
       <label>
         Jable 或 GetAV 详情页地址
         <Input
+          autoFocus
           name="link"
           type="url"
           required
@@ -259,8 +138,10 @@ function App() {
     [adding, add] = useState(false),
     [pending, setPending] = useState(null);
   const busy = pending !== null;
+  const [offline, setOffline] = useState(false);
+  const inflight = useRef(null);
   const watch = useWatch(tab);
-  const revision = watch.code ? null : state?.revision;
+  const revision = watch.code || offline ? null : state?.revision;
   const library = useList("library", tab === 0 ? revision : null, 24);
   const tasks = useList("tasks", tab === 1 ? revision : null, 24);
   const [checked, setChecked] = useState([]);
@@ -285,22 +166,19 @@ function App() {
       }}
     />
   );
-  function block(ids) {
+  function block(selection) {
     showCleanup({
       mode: "block",
-      ids,
-      codes: ids.map(
-        (id) =>
-          tasks.data?.items.find((j) => j.id === id)?.code || id.split("~")[0],
-      ),
+      ids: selection.map((j) => j.id),
+      codes: selection.map((j) => j.code),
     });
   }
   useEffect(() => {
     setChecked([]);
   }, [tab, tasks.query, tasks.status, tasks.site, tasks.kind]);
   async function batchAction(op) {
-    if (op === "delete-batch")
-      return showCleanup({ mode: "delete", ids: checked });
+    const ids = checked.map((j) => j.id);
+    if (op === "delete-batch") return showCleanup({ mode: "delete", ids });
     if (op === "block") return block(checked);
     if (
       !confirm(
@@ -310,21 +188,11 @@ function App() {
       )
     )
       return;
-    const verb = "重试",
-      ids = checked;
     setPending(op);
     try {
       const count = await (await post(op, ids)).json();
       setChecked([]);
-      msg(
-        "已" +
-          verb +
-          " " +
-          count +
-          " 个任务，跳过 " +
-          (ids.length - count) +
-          " 个",
-      );
+      msg("已重试 " + count + " 个任务，跳过 " + (ids.length - count) + " 个");
       await refresh();
     } catch (e) {
       msg(e.message);
@@ -339,25 +207,51 @@ function App() {
     (Object.keys(state?.progress ?? {}).length > 0 ||
       tasks.data?.items.some((j) => j.status === "queued"));
   async function refresh() {
-    const res = await fetch("/api/state");
-    if (res.status === 401) {
-      update(null);
-      set(null);
-      add(false);
-      showChecks([]);
-      setPreview(null);
-      setNetworkError("");
-      return;
+    inflight.current?.abort();
+    const controller = new AbortController();
+    inflight.current = controller;
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch("/api/state", { signal: controller.signal });
+      if (inflight.current !== controller) return;
+      if (res.status === 401) {
+        setOffline(false);
+        showCleanup(null);
+        setChecked([]);
+        update(null);
+        set(null);
+        add(false);
+        showChecks([]);
+        setPreview(null);
+        setNetworkError("");
+        return;
+      }
+      if (!res.ok) throw Error();
+      const data = await res.json();
+      if (inflight.current !== controller) return;
+      setOffline(false);
+      update(data);
+      set((old) => old || data.config);
+    } catch {
+      if (inflight.current === controller) setOffline(true);
+    } finally {
+      clearTimeout(timeout);
+      if (inflight.current === controller) inflight.current = null;
     }
-    const data = await res.json();
-    update(data);
-    set((old) => old || data.config);
   }
   useEffect(() => {
-    let poll = () => refresh().catch(() => msg("服务连接失败"));
+    const poll = () => {
+      if (!inflight.current && !document.hidden) refresh();
+    };
     poll();
-    let timer = setInterval(poll, tracking ? 1000 : 4000);
-    return () => clearInterval(timer);
+    const timer = setInterval(poll, tracking ? 1000 : 4000);
+    document.addEventListener("visibilitychange", poll);
+    window.addEventListener("online", poll);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+      window.removeEventListener("online", poll);
+    };
   }, [tracking]);
   useEffect(() => {
     if (notice) {
@@ -430,7 +324,7 @@ function App() {
       if (op === "add") {
         add(false);
         tasks.search("");
-        tasks.narrow({ status: "", site: "", kind: "" });
+        tasks.narrow({ status: "", site: "", kind: "", sort: "" });
         go(1);
       }
       await refresh();
@@ -446,47 +340,40 @@ function App() {
       setPending(null);
     }
   }
-  const toast = notice && <output>{notice}</output>;
-  if (state === undefined) return toast || null;
+  const toast = offline ? (
+    <output className="offline" role="alert">
+      <WifiOff size={16} />
+      服务连接中断，正在重连
+    </output>
+  ) : (
+    !adding && notice && <output>{notice}</output>
+  );
+  if (state === undefined)
+    return (
+      <div className="boot" role="status">
+        {offline ? (
+          <>
+            <WifiOff size={32} />
+            <h2>暂时无法连接 AVD</h2>
+            <Button variant="outline" onClick={refresh}>
+              重新连接
+            </Button>
+          </>
+        ) : (
+          <>
+            <LoaderCircle className="animate-spin" />
+            正在连接影音库…
+          </>
+        )}
+      </div>
+    );
   if (!state || !c)
     return (
-      <section className="login">
-        <Card>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const fields = e.currentTarget.elements;
-              send("login", {
-                password: fields.pass.value,
-                remember: fields.remember.checked,
-              });
-            }}
-          >
-            <Logo />
-            <h1>访问影音库</h1>
-            <label>
-              访问密码
-              <Input
-                name="pass"
-                autoComplete="current-password"
-                required
-                minLength={6}
-                type="password"
-                placeholder="输入启动时设置的密码"
-              />
-            </label>
-            <label className="remember-login">
-              <input type="checkbox" name="remember" defaultChecked />
-              在此设备上保持登录 30 天
-            </label>
-            <Button disabled={busy}>
-              <LockKeyhole />
-              进入
-            </Button>
-          </form>
-        </Card>
-        {toast}
-      </section>
+      <Login
+        busy={busy}
+        submit={(value) => send("login", value)}
+        notice={notice || (offline ? "连接中断，请检查服务" : "")}
+      />
     );
   if (watch.code)
     return (
@@ -502,6 +389,7 @@ function App() {
           post={post}
           notify={msg}
           filter={(tag) => {
+            library.reset();
             library.search(tag);
             go(0);
           }}
@@ -523,14 +411,31 @@ function App() {
       (preview !== null ||
         c.subscription !== saved.subscription ||
         c.node !== saved.node));
+  const dirty = {
+    2: sitesChanged,
+    3: networkChanged,
+    4: JSON.stringify(settingsFor(4, c, saved)) !== JSON.stringify(saved),
+  };
+  function revert() {
+    if (tab === 3) {
+      set({
+        ...c,
+        mode: saved.mode,
+        proxy: saved.proxy,
+        node: saved.node,
+        subscription: saved.subscription,
+      });
+      setPreview(null);
+      setNetworkError("");
+      showChecks([]);
+    } else {
+      set(settingsFor(tab, saved, c));
+    }
+    msg("");
+  }
   const testDisabled =
     (c.mode === "external" && !c.proxy.trim()) ||
     (c.mode === "internal" && !c.subscription.trim());
-  const jobs = tasks.data?.items;
-  const pageIds = jobs?.map((j) => j.id) ?? [];
-  const allPage =
-    pageIds.length > 0 && pageIds.every((id) => checked.includes(id));
-  const movies = library.data?.items;
   const labels = {
     "U-C": "无码流出 · 中文字幕",
     "M-C": "有码 · 中文字幕",
@@ -546,11 +451,16 @@ function App() {
   }
   function field(k, label, type = "text", min, max) {
     const props = {
-      value: c[k],
+      value: c[k] ?? "",
       onChange: (e) =>
         set({
           ...c,
-          [k]: type === "number" ? Number(e.target.value) : e.target.value,
+          [k]:
+            type === "number"
+              ? e.target.value === ""
+                ? null
+                : Number(e.target.value)
+              : e.target.value,
         }),
     };
     return (
@@ -574,42 +484,16 @@ function App() {
       </label>
     );
   }
-  const empty = (title, action, onClick) => (
-    <div className="empty">
-      <Clapperboard size={40} strokeWidth={1.35} />
-      <h2>{title}</h2>
-      <Button variant="outline" onClick={onClick}>
-        {action}
-      </Button>
-    </div>
-  );
   return (
     <>
-      <aside>
-        <Logo />
-        <nav>
-          {tabs.map((t, i) => {
-            const Icon = icons[i];
-            return (
-              <button key={t} aria-current={tab === i} onClick={() => go(i)}>
-                <Icon size={18} />
-                {t}
-              </button>
-            );
-          })}
-        </nav>
-        <Button
-          type="button"
-          variant="ghost"
-          className="sign-out"
-          disabled={busy}
-          onClick={() => send("logout")}
-        >
-          <LogOut />
-          退出登录
-        </Button>
-        <small>AVD &nbsp; / &nbsp; 2.0</small>
-      </aside>
+      <Sidebar
+        tab={tab}
+        go={go}
+        busy={busy}
+        dirty={dirty}
+        logout={() => send("logout")}
+        progress={state.progress}
+      />
       <main>
         <header>
           <h1>{tabs[tab]}</h1>
@@ -621,304 +505,47 @@ function App() {
               }
             />
           )}
-          <Button onClick={() => add(true)}>
+          <Button
+            onClick={() => {
+              msg("");
+              add(true);
+            }}
+            className="add-movie"
+          >
             <Plus />
             添加影片
           </Button>
         </header>
         {modal}
-        {list &&
-          (list.data ? (
-            <Pagination list={list} />
-          ) : list.error ? (
-            empty("列表加载失败", "重试", list.retry)
-          ) : (
-            <p role="status">正在加载列表…</p>
-          ))}
-        {tab === 0 && movies && (
-          <>
-            {movies.length ? (
-              <div className="gridbox" style={{ "--count": movies.length }}>
-                {movies.map((j) => (
-                  <div className="movie-card" key={j.id}>
-                    {" "}
-                    <button
-                      className="open-movie"
-                      onClick={() => watch.open(j)}
-                    >
-                      <div className="art">
-                        <Film />
-                        <img
-                          alt=""
-                          loading="lazy"
-                          src={"/media/" + j.file + "/poster.jpg"}
-                          onError={(e) => (e.target.hidden = true)}
-                        />
-                      </div>
-                      <b>{j.title}</b>
-                      <small>
-                        {j.code}
-                        {j.resolution
-                          ? " · " + quality(j.resolution)
-                          : ""} · {j.labels.length} 个版本
-                      </small>
-                      <span className="edition-labels">
-                        {[
-                          ...new Set(
-                            j.labels.map((label) => label.split(" · ")[0]),
-                          ),
-                        ].map((name) => (
-                          <span key={name}>{name}</span>
-                        ))}
-                      </span>
-                    </button>
-                    <button
-                      className="block-movie"
-                      aria-label={"屏蔽 " + j.code}
-                      onClick={() =>
-                        showCleanup({
-                          mode: "block",
-                          ids: [j.id],
-                          codes: [j.code],
-                        })
-                      }
-                    >
-                      屏蔽
-                    </button>
-                  </div>
-                ))}
-              </div>
-            ) : library.query.trim() ? (
-              empty("没有匹配的影片", "清空搜索", () => library.search(""))
-            ) : (
-              empty("媒体库暂无影片", "设置自动订阅", () => go(2))
-            )}
-          </>
+        {tab === 0 && (
+          <Library
+            list={library}
+            open={watch.open}
+            block={(j) =>
+              showCleanup({ mode: "block", ids: [j.id], codes: [j.code] })
+            }
+            setup={() => go(2)}
+          />
         )}
         {tab === 1 && (
-          <>
-            <div className="batch-actions">
-              <select
-                aria-label="任务状态"
-                value={tasks.status}
-                onChange={(e) => tasks.setStatus(e.target.value)}
-              >
-                <option value="">全部状态</option>
-                {Object.entries(status).map(([key, label]) => (
-                  <option key={key} value={key}>
-                    {key === "blocked"
-                      ? "访问受限"
-                      : key === "done"
-                        ? "已完成（成功）"
-                        : label}
-                  </option>
-                ))}
-              </select>
-              <select
-                aria-label="任务站点"
-                value={tasks.site}
-                onChange={(e) => tasks.narrow({ site: e.target.value })}
-              >
-                <option value="">全部站点</option>
-                <option>Jable</option>
-                <option>GetAV</option>
-              </select>
-              <select
-                aria-label="任务版本"
-                value={tasks.kind}
-                onChange={(e) => tasks.narrow({ kind: e.target.value })}
-              >
-                <option value="">全部版本</option>
-                <option value="M">有码</option>
-                <option value="A">AI 去码</option>
-                <option value="U">无码 / 无码流出</option>
-                <option value="X">无码（待确认）</option>
-                <option value="O">原版</option>
-              </select>
-              {[
-                ["block", "批量屏蔽"],
-                ["retry-batch", "批量重试"],
-                ["delete-batch", "批量删除"],
-              ].map(([op, label]) => (
-                <Button
-                  key={op}
-                  variant="outline"
-                  disabled={busy || !checked.length}
-                  onClick={() => batchAction(op)}
-                >
-                  {label}
-                </Button>
-              ))}
-              {checked.length > 0 && (
-                <Button variant="ghost" onClick={() => setChecked([])}>
-                  清空选择（{checked.length}）
-                </Button>
-              )}
-              <Button
-                variant="ghost"
-                onClick={() => showCleanup({ mode: "manage" })}
-              >
-                屏蔽管理
-              </Button>
-            </div>
-            {jobs &&
-              (jobs.length ? (
-                <div className="task-scroll">
-                  <table className="task-table">
-                    <thead>
-                      <tr>
-                        <th>
-                          <input
-                            type="checkbox"
-                            aria-label="全选本页"
-                            disabled={busy}
-                            checked={allPage}
-                            ref={(node) => {
-                              if (node)
-                                node.indeterminate =
-                                  !allPage &&
-                                  pageIds.some((id) => checked.includes(id));
-                            }}
-                            onChange={() =>
-                              setChecked(
-                                allPage
-                                  ? checked.filter(
-                                      (id) => !pageIds.includes(id),
-                                    )
-                                  : [...new Set([...checked, ...pageIds])],
-                              )
-                            }
-                          />
-                        </th>
-                        <th>番号</th>
-                        <th>标题</th>
-                        <th>站点 / 版本</th>
-                        <th>状态</th>
-                        <th>下载进度</th>
-                        <th>操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {jobs.map((j) => (
-                        <tr key={j.id} data-selected={checked.includes(j.id)}>
-                          <td>
-                            <input
-                              type="checkbox"
-                              disabled={busy}
-                              aria-label={"选择 " + j.code}
-                              checked={checked.includes(j.id)}
-                              onChange={(e) =>
-                                setChecked(
-                                  e.target.checked
-                                    ? [...checked, j.id]
-                                    : checked.filter((id) => id !== j.id),
-                                )
-                              }
-                            />
-                          </td>
-                          <td>
-                            <b>{j.code}</b>
-                          </td>
-                          <td>
-                            <div className="task-title" title={j.title}>
-                              {j.title || "—"}
-                            </div>
-                            {j.error && <em>{j.error}</em>}
-                            {j.status === "blocked" && (
-                              <SiteLink href={j.url}>在浏览器查看原页</SiteLink>
-                            )}
-                          </td>
-                          <td>
-                            {j.site}
-                            <small>
-                              {[j.label, quality(j.resolution)]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </small>
-                          </td>
-                          <td>
-                            <span className={"task-state " + j.status}>
-                              {j.status === "blocked"
-                                ? "访问受限"
-                                : status[j.status]}
-                            </span>
-                          </td>
-                          <td>
-                            {(state.progress[j.id] ?? j.progress) ? (
-                              <Transfer
-                                progress={state.progress[j.id] ?? j.progress}
-                                paused={j.status === "paused"}
-                              />
-                            ) : j.status === "done" ? (
-                              "100%"
-                            ) : (
-                              "—"
-                            )}
-                          </td>
-                          <td>
-                            <div className="row-actions">
-                              {j.status === "done" ? (
-                                <Button onClick={() => watch.open(j)}>
-                                  播放
-                                </Button>
-                              ) : (
-                                <>
-                                  <Button
-                                    variant="outline"
-                                    onClick={() =>
-                                      send(
-                                        ["running", "queued"].includes(j.status)
-                                          ? "pause"
-                                          : "retry",
-                                        j.id,
-                                      )
-                                    }
-                                  >
-                                    {["running", "queued"].includes(j.status)
-                                      ? "暂停"
-                                      : j.status === "paused"
-                                        ? "继续下载"
-                                        : j.status === "blocked"
-                                          ? "手动重试"
-                                          : "重新下载"}
-                                  </Button>
-                                </>
-                              )}
-                              <Button
-                                variant="ghost"
-                                onClick={() => block([j.id])}
-                              >
-                                屏蔽
-                              </Button>
-                              <Button
-                                variant="ghost"
-                                onClick={() =>
-                                  showCleanup({ mode: "delete", ids: [j.id] })
-                                }
-                              >
-                                删除
-                              </Button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : tasks.status || tasks.site || tasks.kind ? (
-                empty("没有符合条件的任务", "重置筛选", () =>
-                  tasks.narrow({ status: "", site: "", kind: "" }),
-                )
-              ) : tasks.query.trim() ? (
-                empty("没有匹配的任务", "清空搜索", () => tasks.search(""))
-              ) : (
-                empty("暂无下载任务", "添加影片", () => add(true))
-              ))}
-          </>
+          <Tasks
+            list={tasks}
+            checked={checked}
+            setChecked={setChecked}
+            busy={busy}
+            progress={state.progress}
+            add={() => add(true)}
+            open={watch.open}
+            send={send}
+            batchAction={batchAction}
+            block={block}
+            showCleanup={showCleanup}
+          />
         )}
         {tab >= 2 && tab <= 4 && (
           <form
             className="panel"
+            data-tab={tab}
             onSubmit={(e) => {
               e.preventDefault();
               if (
@@ -1190,7 +817,28 @@ function App() {
               </>
             )}
             <footer>
+              {dirty[tab] ? (
+                <div className="draft">
+                  <span role="status">有未保存的更改</span>
+                  <Button
+                    variant="ghost"
+                    type="button"
+                    aria-label="撤销本页更改"
+                    title="撤销本页更改"
+                    disabled={busy}
+                    onClick={revert}
+                  >
+                    <Undo2 />
+                    <span>撤销</span>
+                  </Button>
+                </div>
+              ) : null}
               <Button disabled={busy}>
+                {pending === "save" ? (
+                  <LoaderCircle className="animate-spin" />
+                ) : (
+                  <Check />
+                )}
                 {pending === "save" ? "保存中" : "保存设置"}
               </Button>
               {tab !== 4 && (
@@ -1219,33 +867,18 @@ function App() {
             </footer>
           </form>
         )}
-        {tab === 5 && (
-          <section className="panel log-panel">
-            {state.logs.length ? (
-              <ol>
-                {state.logs.map(({ timestamp, message }, i) => (
-                  <li key={i}>
-                    <time dateTime={timestamp} title={timestamp}>
-                      {logTime.format(new Date(timestamp)).replaceAll("/", "-")}
-                    </time>
-                    <span>{message}</span>
-                  </li>
-                ))}
-              </ol>
-            ) : (
-              "暂无运行记录"
-            )}
-          </section>
-        )}
+        {tab === 5 && <Logs logs={state.logs} />}
       </main>
       {adding && (
         <dialog
+          aria-label="添加影片"
           ref={(el) => {
             if (el && !el.open) el.showModal();
           }}
-          onCancel={() => add(false)}
+          onCancel={(e) => (busy ? e.preventDefault() : add(false))}
         >
           <Button
+            disabled={busy}
             className="float-right"
             variant="ghost"
             aria-label="关闭"

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import { Button } from "./button";
 import { Movie, PlayerStatus } from "./movie";
@@ -8,6 +8,7 @@ const prefix = "#/watch?";
 export function useWatch(tab) {
   const [hash, setHash] = useState(location.hash);
   const previousTop = useRef(null);
+  const previousId = useRef(null);
   const params = new URLSearchParams(
     hash.startsWith(prefix) ? hash.slice(prefix.length) : "",
   );
@@ -24,11 +25,18 @@ export function useWatch(tab) {
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (code) window.scrollTo(0, 0);
     else if (previousTop.current !== null) {
       window.scrollTo(0, previousTop.current);
       previousTop.current = null;
+      if (previousId.current) {
+        const source = Array.from(
+          document.querySelectorAll("[data-return-id]"),
+        ).find((el) => el.dataset.returnId === previousId.current);
+        source?.focus({ preventScroll: true });
+        previousId.current = null;
+      }
     }
   }, [code]);
 
@@ -40,6 +48,7 @@ export function useWatch(tab) {
       history.replaceState(history.state, "", link);
     } else {
       previousTop.current = window.scrollY;
+      previousId.current = job.id;
       history.pushState({ avdFrom: tab }, "", link);
     }
     setHash(link);
@@ -51,6 +60,7 @@ export function useWatch(tab) {
       return;
     }
     previousTop.current = 0;
+    previousId.current = null;
     history.replaceState(null, "", location.pathname + location.search);
     setHash("");
   }

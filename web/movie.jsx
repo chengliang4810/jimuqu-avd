@@ -9,6 +9,7 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "./button";
+import { Playback } from "./playback";
 
 export function quality(resolution) {
   return resolution === "2160p" ? "4K" : resolution;
@@ -34,10 +35,11 @@ function Gallery({ items, base, player }) {
   const [index, select] = useState(0);
   const viewer = useRef(null);
   const resume = useRef(false);
+  const touch = useRef(null);
   const change = (step) =>
     select((i) => (i + step + items.length) % items.length);
   const thumbnails = items.filter((photo) => photo.thumbnail).length;
-  const item = items[index];
+  const item = items[index] ?? items[0];
   function open(i) {
     resume.current = !player.current.paused;
     player.current.pause();
@@ -65,6 +67,7 @@ function Gallery({ items, base, player }) {
             onClick={() => open(i)}
           >
             <img
+              loading="lazy"
               src={base + photo.file + (photo.thumbnail ? "?thumb" : "")}
               alt={"剧照 " + (i + 1)}
             />
@@ -119,6 +122,19 @@ function Gallery({ items, base, player }) {
           </Button>
         </div>
         <img
+          onTouchStart={(e) => {
+            const finger = e.touches[0];
+            touch.current =
+              e.touches.length === 1 ? [finger.clientX, finger.clientY] : null;
+          }}
+          onTouchEnd={(e) => {
+            if (!touch.current || e.touches.length) return;
+            const dx = e.changedTouches[0].clientX - touch.current[0];
+            const dy = e.changedTouches[0].clientY - touch.current[1];
+            touch.current = null;
+            if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.5)
+              change(dx < 0 ? 1 : -1);
+          }}
           key={item.file}
           src={base + item.file + (item.thumbnail ? "?thumb" : "")}
           alt={"剧照 " + (index + 1)}
@@ -242,7 +258,6 @@ export function Movie({ current, versions, play, filter }) {
     ["制作商", meta.studio],
     ["导演", meta.director],
     ["系列", meta.series],
-    ["演员", meta.actors.join("、")],
   ].filter(([, value]) => value);
   return (
     <>
@@ -251,6 +266,7 @@ export function Movie({ current, versions, play, filter }) {
         title={meta.title || meta.code}
         src={base + encodeURIComponent(meta.file) + ".mp4"}
       />
+      <Playback player={player} job={current} />
       <div className="versions" aria-label="可用版本">
         {versions.map((job) => (
           <Button
@@ -283,7 +299,36 @@ export function Movie({ current, versions, play, filter }) {
             </div>
           ))}
         </dl>
-        {meta.genres.length > 0 && (
+        {meta.actors?.length > 0 && (
+          <section className="cast" aria-label="演员">
+            <h3>演员</h3>
+            <div>
+              {meta.actors.map((actor, i) => {
+                const slot = meta.actor_slots?.[i] ?? i;
+                return (
+                  <button
+                    type="button"
+                    key={slot}
+                    onClick={() => filter(actor)}
+                    aria-label={"查看演员 " + actor + " 的影片"}
+                  >
+                    <span className="portrait" aria-hidden="true">
+                      {Array.from(actor)[0]}
+                      <img
+                        loading="lazy"
+                        alt=""
+                        src={base + "actors/" + slot + ".jpg"}
+                        onError={(e) => (e.currentTarget.hidden = true)}
+                      />
+                    </span>
+                    {actor}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+        {meta.genres?.length > 0 && (
           <div className="tags" aria-label="影片标签">
             {meta.genres.map((tag) => (
               <Button
@@ -299,7 +344,12 @@ export function Movie({ current, versions, play, filter }) {
         )}
       </section>
       {meta.stills?.length > 0 && (
-        <Gallery items={meta.stills} base={base} player={player} />
+        <Gallery
+          key={meta.stills.length}
+          items={meta.stills}
+          base={base}
+          player={player}
+        />
       )}
     </>
   );
