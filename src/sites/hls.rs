@@ -228,7 +228,7 @@ impl Vod {
             if jobs.len() >= 5
                 && let Some(result) = jobs.join_next().await
             {
-                progress.advance(result??);
+                result??;
             }
             let client = client.clone();
             let referer = referer.to_owned();
@@ -237,11 +237,12 @@ impl Vod {
                 let data = part(&client, &url, &referer, retries, &traffic)
                     .await
                     .map_err(|e| part_error(e, index, total))?;
-                save(&path, &data)
+                traffic.advance(save(&path, &data)?);
+                Ok::<_, anyhow::Error>(())
             });
         }
         while let Some(result) = jobs.join_next().await {
-            progress.advance(result??);
+            result??;
         }
 
         let routes = Router::new()

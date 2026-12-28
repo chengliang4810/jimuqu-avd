@@ -1053,6 +1053,25 @@ try {
       }),
     );
   }
+  insert.run(
+    "retry-demo",
+    "retrying",
+    JSON.stringify({
+      code: "RETRY-001",
+      title: "分片断点测试",
+      kind: "M",
+      retry_at: Math.floor(Date.now() / 1000) + 900,
+      progress: {
+        total: 1510,
+        completed: 1359,
+        bytes: 5033164800,
+        file: false,
+      },
+    }),
+  );
+  seed.exec(
+    "update jobs set attempts=1,error='第 1364/1510 个分片下载失败，视频来源返回 HTTP 503，已保留已有分片' where id='retry-demo'",
+  );
   seed.exec("COMMIT");
   seed.close();
   const pageRequest = async (query) =>
@@ -1085,6 +1104,16 @@ try {
   await p.reload();
   await click("下载任务");
   const taskSearch = p.getByRole("textbox", { name: "搜索标题或番号" });
+  await taskSearch.fill("RETRY-001");
+  await p.getByLabel("任务状态").selectOption("retrying");
+  await p.getByText("剩余 4 次").waitFor();
+  await p.getByText(/可重试.*还需/).waitFor();
+  await p.getByText(/已缓存.*1359 \/ 1510/).waitFor();
+  await checkLayout("retrying");
+  const manual = p.waitForResponse((r) => r.url() === url + "/api/retry");
+  await click("立即重试");
+  assert.equal((await manual).status(), 200);
+  await p.getByLabel("任务状态").selectOption("");
   await taskSearch.fill("分页样片");
   await p.getByText("共 53 项").waitFor();
   assert.equal(await p.locator(".task-table tbody tr").count(), 24);

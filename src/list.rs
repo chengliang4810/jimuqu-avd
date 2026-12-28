@@ -85,7 +85,7 @@ impl ListQuery {
                 let order = match self.sort.as_str() {
                     "" => "(status='cancelled'),rowid desc",
                     "active" => {
-                        "case status when 'running' then 0 when 'queued' then 1 when 'cancelled' then 3 else 2 end,rowid desc"
+                        "case status when 'running' then 0 when 'queued' then 1 when 'retrying' then 1 when 'cancelled' then 3 else 2 end,rowid desc"
                     }
                     "oldest" => "rowid",
                     _ => anyhow::bail!("未知排序方式"),
@@ -95,6 +95,7 @@ impl ListQuery {
                         self.status.as_str(),
                         "" | "running"
                             | "queued"
+                            | "retrying"
                             | "paused"
                             | "done"
                             | "failed"
@@ -156,8 +157,8 @@ impl ListQuery {
                 let mut stmt = tx.prepare(&format!(
                     "select id,site,url,status,error,json_extract(meta,'$.code'),
                             json_extract(meta,'$.title'),json_extract(meta,'$.label'),
-                            case when status='paused' then json_extract(meta,'$.progress') end,
-                            json_extract(meta,'$.resolution')
+                            case when status in ('paused','queued','retrying','failed','blocked') then json_extract(meta,'$.progress') end,
+                            json_extract(meta,'$.resolution'), attempts,json_extract(meta,'$.retry_at'),json_extract(meta,'$.priority')
                      from jobs where rowid in (
                        select rowid from {from} order by {order} limit ?2 offset ?3
                      ) order by {order}"
@@ -169,7 +170,7 @@ impl ListQuery {
                     Ok(json!({
                         "id":text(0)?, "site":text(1)?, "url":text(2)?, "status":text(3)?,
                         "error":text(4)?, "code":text(5)?, "title":field(6)?, "label":field(7)?,
-                        "progress":progress, "resolution":field(9)?
+                        "attempts":r.get::<_,u32>(10)?, "retry_at":r.get::<_,Option<i64>>(11)?, "priority":r.get::<_,Option<i32>>(12)?, "progress":progress, "resolution":field(9)?
                     }))
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -256,11 +257,7 @@ pub fn batch(db: &Connection, ids: &Value) -> Result<Value> {
             .is_some_and(|a| (1..=5000).contains(&a.len()) && a.iter().all(Value::is_string)),
         "无效的任务列表"
     );
-    let sql = "update jobs set status='queued',attempts=0,error='' where status in ('failed','blocked','paused','cancelled','skipped')";
-    let count = db.execute(
-        &format!("{sql} and id in (select value from json_each(?))"),
-        [ids.to_string()],
-    )?;
+    let count = queue::retry(db, ids)?;
     Ok(json!(count))
 }
 
@@ -270,7 +267,7 @@ mod tests {
 
     fn sample() -> Result<Connection> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch("create table jobs(id text primary key, status text, site text, url text default '', error text default '', meta text);")?;
+        db.execute_batch("create table jobs(id text primary key, status text, site text, url text default '', attempts integer default 0, error text default '', meta text);")?;
         create_indexes(&db)?;
         for (i, (code, site, kind, status, hidden)) in [
             ("B-02", "Jable", "M", "done", false),

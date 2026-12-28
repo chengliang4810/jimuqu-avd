@@ -50,6 +50,7 @@ function settingsFor(tab, draft, saved) {
       "directory",
       "parallel",
       "retries",
+      "task_retries",
       "timeout",
       "retain",
       "policy",
@@ -205,7 +206,7 @@ function App() {
     !watch.code &&
     tab === 1 &&
     (Object.keys(state?.progress ?? {}).length > 0 ||
-      tasks.data?.items.some((j) => j.status === "queued"));
+      tasks.data?.items.some((j) => ["queued", "retrying"].includes(j.status)));
   async function refresh() {
     inflight.current?.abort();
     const controller = new AbortController();
@@ -320,6 +321,7 @@ function App() {
           setPreview(null);
         }
       }
+      if (op === "retry") msg("已优先排队，有空位时开始下载");
       if (op === "scan") msg("已安排扫描，请在运行日志查看结果");
       if (op === "add") {
         add(false);
@@ -529,6 +531,9 @@ function App() {
         )}
         {tab === 1 && (
           <Tasks
+            offline={state.offline}
+            now={state.now}
+            limit={state.config.task_retries}
             list={tasks}
             checked={checked}
             setChecked={setChecked}
@@ -737,7 +742,12 @@ function App() {
                     <h2>下载任务</h2>
                     {field("parallel", "同时下载数量", "number", 1, 16)}
                     {field("timeout", "网络超时（秒）", "number", 5, 300)}
-                    {field("retries", "失败重试次数", "number", 0, 10)}
+                    {field("retries", "单个分片重试次数", "number", 0, 10)}
+                    {field("task_retries", "任务自动重试次数", "number", 0, 10)}
+                    <small>
+                      任务失败后依次等待 1、5、15、30 分钟，之后每次等 30
+                      分钟。设为 0 可关闭任务自动重试。访问受限时需手动重试。
+                    </small>
                     {field(
                       "retain",
                       "最多保留视频文件数（0 为不限）",

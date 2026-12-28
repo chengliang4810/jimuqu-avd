@@ -5,6 +5,7 @@ mod auth;
 mod console;
 mod list;
 mod network;
+mod queue;
 mod sites;
 mod storage;
 mod subscriptions;
@@ -39,6 +40,8 @@ struct Config {
     minutes: u32,
     parallel: usize,
     retries: u32,
+    #[serde(default = "queue::default_retries")]
+    task_retries: u32,
     retain: usize,
     directory: Option<String>,
     #[serde(default)]
@@ -63,6 +66,7 @@ impl Default for Config {
             minutes: 10,
             parallel: 3,
             retries: 2,
+            task_retries: queue::default_retries(),
             retain: 0,
             directory: None,
             policy: Policy::Preferred,
@@ -147,7 +151,7 @@ impl App {
         if added == 0 && !manual && !title.is_empty() {
             self.db.execute(
                 "update jobs set meta=json_set(meta,'$.title',?1) where id=?2
-                 and status in ('queued','paused','failed','blocked')
+                 and status in ('queued','retrying','paused','failed','blocked')
                  and coalesce(json_extract(meta,'$.title'),'')=''",
                 params![title, id],
             )?;
@@ -169,7 +173,7 @@ impl App {
             .subscription
             .as_ref()
             .map_or(&[][..], |s| s.nodes.as_slice());
-        json!({"config":config,"revision":self.db.total_changes(),"progress":progress,
+        json!({"offline":self.net.offline,"now":Local::now().timestamp(),"config":config,"revision":self.db.total_changes(),"progress":progress,
             "logs":self.logs,"nodes":nodes,"scanning":self.scanning,
             "next_pages":subscriptions::next_pages(&self.db)})
     }
@@ -248,8 +252,9 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
                 && c.minutes > 0
                 && c.minutes <= 1440
                 && c.retries <= 10
+                && c.task_retries <= 10
                 && (5..=300).contains(&c.timeout),
-            "请检查并发、间隔和超时范围"
+            "请检查并发、间隔、重试次数和超时范围"
         );
         ensure!(
             c.order.len() == 6
@@ -358,23 +363,20 @@ async fn action(a: Shared, op: &str, v: Value) -> Result<Value> {
         "add" => {
             ensure!(app.add(id.trim(), "", "")? == 1, "任务已存在")
         }
-        "pause" | "retry" => {
-            let status = match op {
-                "pause" => "paused",
-
-                _ => "queued",
-            };
+        "retry" => {
+            ensure!(
+                queue::retry(&app.db, &json!([id]))? > 0,
+                "任务状态已变化，请刷新列表"
+            );
+        }
+        "pause" => {
             let progress = app
                 .running
                 .get(id)
-                .filter(|_| op == "pause")
                 .map(|job| job.progress.snapshot(false).to_string());
-            app.db.execute(
-                "update jobs set status=?,attempts=0,error='',meta=case when ?2 is null
-                 then json_remove(meta,'$.progress') else json_set(meta,'$.progress',json(?2)) end
-                 where id=?3 and status not in ('done','removed')",
-                params![status, progress, id],
-            )?;
+            app.db.execute("update jobs set status='paused',attempts=0,error='',
+                meta=json_remove(case when ?1 is null then meta else json_set(meta,'$.progress',json(?1)) end,'$.priority','$.retry_at')
+                where id=?2 and status in ('queued','retrying','running')",params![progress,id])?;
             if let Some(h) = app.running.remove(id) {
                 h.task.abort()
             }
@@ -423,6 +425,7 @@ async fn retry_subscription(a: Shared) {
 }
 
 async fn worker(a: Shared) -> Result<()> {
+    let next_sql = queue::next_sql();
     let mut next = tokio::time::Instant::now();
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -443,22 +446,23 @@ async fn worker(a: Shared) -> Result<()> {
             }
         }
         while app.running.len() < app.c.parallel {
-            let job = app.db.query_row(
-                &format!("select id,url,attempts,json_extract(meta,'$.code'),json_extract(meta,'$.hint'),
-                 case when json_type(meta,'$.directory') is null and attempts=0 and json_type(meta,'$.progress') is null
-                 then ?1 else json_extract(meta,'$.directory') end
-                 from jobs j where status='queued' and not exists(
-                   select 1 from jobs r where r.status='running' and json_extract(r.meta,'$.code')=json_extract(j.meta,'$.code'))
-                 order by attempts,{},rowid limit 1", version::PREFERRED_ORDER), [&app.c.directory],
-                |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,
-                    r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?)));
+            let job = app.db.query_row(&next_sql, [&app.c.directory], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, u32>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            });
             let (id, url, n, code, hint, directory) = match job {
                 Ok(j) => j,
                 Err(rusqlite::Error::QueryReturnedNoRows) => break,
                 Err(e) => return Err(e.into()),
             };
             app.db.execute(
-                "update jobs set status='running',error='',attempts=attempts+1,meta=json_set(meta,'$.directory',?2) where id=?1",
+                "update jobs set status='running',error='',attempts=attempts+1,meta=json_set(json_remove(meta,'$.priority','$.retry_at'),'$.directory',?2) where id=?1",
                 params![id, directory],
             )?;
             let state = a.clone();
@@ -492,28 +496,39 @@ async fn worker(a: Shared) -> Result<()> {
                 .await;
                 let mut app = state.lock().await;
                 app.running.remove(&id);
-                let (status, meta, error) = match result {
-                    Ok(Some(m)) => ("done", Some(m.to_string()), String::new()),
-                    Ok(None) => ("skipped", None, "已有相同或优先版本".into()),
-                    Err(e) => (
-                        if e.is::<sites::AccessDenied>() {
-                            "blocked"
-                        } else if n < c.retries {
-                            "queued"
+                let saved = match result {
+                    Ok(movie) => {
+                        let (status, error) = if movie.is_some() {
+                            ("done", "")
                         } else {
-                            "failed"
-                        },
-                        None,
-                        network::error_message(e),
-                    ),
+                            ("skipped", "已有相同或优先版本")
+                        };
+                        app.db.execute("update jobs set status=?,meta=coalesce(?,meta),error=?,finished=unixepoch() where id=? and status='running'",
+                            params![status,movie.map(|m|m.to_string()),error,id]).map(|_|(status,error.to_owned())).map_err(anyhow::Error::from)
+                    }
+                    Err(e) => {
+                        let blocked = e.is::<sites::AccessDenied>();
+                        let error = network::error_message(e);
+                        queue::failure(
+                            &app.db,
+                            &id,
+                            n,
+                            app.c.task_retries,
+                            blocked,
+                            &error,
+                            updates.snapshot(false),
+                        )
+                        .map(|status| (status, error))
+                    }
+                };
+                let (status, error) = match saved {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        app.log(e.to_string());
+                        return;
+                    }
                 };
                 app.log(format!("{id} · {status} {error}"));
-                if let Err(e) = app.db.execute(
-                    "update jobs set status=?,meta=coalesce(?,meta),error=?,finished=unixepoch() where id=? and status='running'",
-                    params![status, meta, error, id],
-                ) {
-                    app.log(e.to_string())
-                }
                 if status == "done"
                     && let Err(e) = app.prune(Some(&code))
                 {
@@ -532,7 +547,8 @@ fn open_database(path: &std::path::Path) -> Result<Connection> {
  create table if not exists jobs(id text primary key,site text,url text,status text,meta text default '{}',error text default '',attempts integer default 0,finished integer default 0);
  create index if not exists movie_file on jobs(json_extract(meta,'$.file')) where status='done';
  create index if not exists job_queue on jobs(status,json_extract(meta,'$.code'));
- update jobs set status='queued',attempts=max(0,attempts-1),meta=json_set(meta,'$.directory',json_extract(meta,'$.directory')) where status='running';")?;
+ update jobs set status='queued',attempts=max(0,attempts-1),meta=json_set(meta,'$.priority',1,'$.directory',json_extract(meta,'$.directory')) where status='running';")?;
+    queue::restore(&db, storage::TEMP.as_ref())?;
     list::create_indexes(&db)?;
     subscriptions::init(&db)?;
     Ok(db)

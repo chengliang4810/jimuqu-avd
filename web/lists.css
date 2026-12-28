@@ -544,7 +544,7 @@
   width: 21%;
 }
 .task-table th:nth-child(7) {
-  width: 184px;
+  width: 192px;
 }
 .task-table tbody tr {
   border-top: 1px solid var(--color-border);
@@ -618,6 +618,30 @@
     var(--color-destructive) 8%,
     var(--color-card)
   );
+}
+.task-state.retrying,
+.retry-info {
+  color: light-dark(#994400, #ffb260);
+}
+.task-state.retrying {
+  background: color-mix(in srgb, currentColor 10%, var(--color-card));
+}
+.retry-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  margin-top: 4px;
+}
+.retry-info button {
+  color: var(--color-foreground);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  min-height: 30px;
+  min-width: 44px;
+  cursor: pointer;
 }
 .task-state.running {
   background: var(--color-primary);

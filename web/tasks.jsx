@@ -21,6 +21,7 @@ import { fileSize, quality } from "./movie";
 export const status = {
   running: "下载中",
   queued: "等待中",
+  retrying: "等待重试",
   paused: "已暂停",
   failed: "失败",
   blocked: "访问受限，已停止自动重试",
@@ -51,15 +52,22 @@ function remainingTime(seconds) {
   if (minutes) return minutes + " 分 " + rest + " 秒";
   return rest + " 秒";
 }
-function Transfer({ progress, paused }) {
-  if (!progress?.total && !progress?.file) return null;
+function Transfer({ progress, paused, cached }) {
+  if (!progress?.total && !progress?.file) {
+    return progress?.completed ? (
+      <small>
+        已缓存 {progress.completed} 个分片 · {fileSize(progress.bytes)}
+      </small>
+    ) : null;
+  }
+  if (cached && progress.file) return <small>直接下载需重新开始</small>;
   const { file, completed, total, bytes, bytes_per_second, remaining_seconds } =
     progress;
   const finished = total > 0 && completed === total;
   const percent = total
     ? Math.floor((completed / total) * 1000) / 10 + "%"
     : "";
-  const speed = paused ? 0 : bytes_per_second / 1e6;
+  const speed = paused || cached ? 0 : bytes_per_second / 1e6;
   const unit = file
     ? [fileSize(bytes), total && fileSize(total)].filter(Boolean).join(" / ")
     : completed + " / " + total + " 分片 · " + fileSize(bytes);
@@ -71,14 +79,15 @@ function Transfer({ progress, paused }) {
         max={total || 1}
       />
       <span>
-        {finished && !paused
+        {cached && "已缓存 "}
+        {finished && !paused && !cached
           ? file
             ? "正在校验"
             : "正在合并和校验"
           : percent || "已下载"}{" "}
         · {unit}
       </span>
-      {!finished && (
+      {!finished && !cached && (
         <div className="rate">
           <span title="最近 5 秒接收的平均下载速度">
             下载速度{" "}
@@ -111,6 +120,7 @@ function Transfer({ progress, paused }) {
 const stateIcon = {
   running: ArrowDownToLine,
   queued: Clock3,
+  retrying: RotateCcw,
   failed: CircleAlert,
   done: Check,
   blocked: Ban,
@@ -132,7 +142,9 @@ function RowActions({ job, busy, send, open, block, showCleanup }) {
         ? "继续下载"
         : job.status === "blocked"
           ? "手动重试"
-          : "重新下载";
+          : job.status === "retrying" || job.status === "failed"
+            ? "立即重试"
+            : "重新下载";
   return (
     <div className="row-actions">
       <Button
@@ -173,7 +185,36 @@ function RowActions({ job, busy, send, open, block, showCleanup }) {
   );
 }
 
+function RetryInfo({ job, now, limit, offline, busy, send }) {
+  const seconds = Math.max(0, job.retry_at - now);
+  const time = new Date(job.retry_at * 1000).toLocaleTimeString("zh-CN", {
+    hour12: false,
+  });
+  return (
+    <div className="retry-info">
+      <span>
+        {seconds
+          ? time + " 可重试（还需 " + remainingTime(seconds) + "）"
+          : offline
+            ? "等待代理恢复"
+            : "已到重试时间，等待空位"}
+      </span>
+      <span>剩余 {Math.max(1, limit - job.attempts + 1)} 次</span>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => send("pause", job.id)}
+      >
+        暂停
+      </button>
+    </div>
+  );
+}
+
 export function Tasks({
+  offline,
+  now,
+  limit,
   list,
   checked,
   setChecked,
@@ -334,7 +375,25 @@ export function Tasks({
                       <div className="task-title" title={j.title}>
                         {j.title || "—"}
                       </div>
-                      {j.error && <em>{j.error}</em>}
+                      {j.status === "retrying" && (
+                        <RetryInfo
+                          offline={offline}
+                          job={j}
+                          now={now}
+                          limit={limit}
+                          busy={busy}
+                          send={actions.send}
+                        />
+                      )}
+                      {j.error &&
+                        (j.status === "retrying" ? (
+                          <small>上次尝试 · {j.error}</small>
+                        ) : (
+                          <em>{j.error}</em>
+                        ))}
+                      {j.status === "queued" && j.priority === 2 && (
+                        <small>已优先排队</small>
+                      )}
                       {j.status === "blocked" && (
                         <SiteLink href={j.url}>在浏览器查看原页</SiteLink>
                       )}
@@ -358,6 +417,7 @@ export function Tasks({
                         <Transfer
                           progress={transfer}
                           paused={j.status === "paused"}
+                          cached={!["paused", "running"].includes(j.status)}
                         />
                       ) : j.status === "done" ? (
                         "100%"

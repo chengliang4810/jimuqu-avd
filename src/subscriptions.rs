@@ -165,6 +165,13 @@ pub fn save(db: &Connection, previous: &Config, c: &Config) -> Result<()> {
         "insert or replace into settings values(1,?)",
         [serde_json::to_string(c)?],
     )?;
+    if c.task_retries < previous.task_retries {
+        tx.execute(
+            "update jobs set status='failed',meta=json_remove(meta,'$.retry_at')
+            where status='retrying' and attempts>?",
+            [c.task_retries],
+        )?;
+    }
     if c.getav_filters != previous.getav_filters {
         tx.execute("delete from scan_progress where site='GetAV'", [])?;
     }
